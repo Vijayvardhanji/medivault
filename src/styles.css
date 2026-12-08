@@ -1044,3 +1044,8 @@ body:has(.mv-login-heading) .mv-app-container > header > div:first-child > div:f
     transition: none !important;
   }
 }
+
+/* Loading spinner (used by the public emergency page) */
+@keyframes mvSpin { to { transform: rotate(360deg); } }
+.mv-spin { animation: mvSpin 1s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .mv-spin { animation: none; } }

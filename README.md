@@ -13,11 +13,12 @@ Full profile management stays behind your own sign-in.
 | Layer          | Technology |
 | -------------- | ---------- |
 | **Frontend**   | React + Vite |
-| **Styling**    | Tailwind CSS |
-| **Storage**    | Browser `localStorage` (accounts, family profiles, sessions) |
-| **Auth**       | Password hashing via SHA-256 (client-side) |
+| **Styling**    | Inline styles + `src/styles.css` |
+| **Backend**    | Vercel serverless functions (`api/`) |
+| **Database**   | MongoDB (Atlas) — users and family profiles |
+| **Auth**       | bcrypt-hashed passwords, signed JWT in an HttpOnly session cookie, login lockout after repeated failures |
 | **QR Code**    | Generated client-side, encodes emergency data + link |
-| **AI Summary** | Anthropic API, called via a Vercel serverless function (`api/summarize.js`) |
+| **AI Summary** | Google Gemini API, called via a Vercel serverless function (`api/summarize.js`) |
 | **PWA**        | `manifest.json` + service worker — installable on Android/iOS |
 | **Hosting**    | Vercel |
 
@@ -35,7 +36,7 @@ flowchart TD
     C --> E[Open a profile]
     E --> F[Real QR code generated<br/>encodes data + emergency link]
 
-    G[Returning user opens app] --> H[Sign in<br/>account persists in this browser]
+    G[Returning user opens app] --> H[Sign in<br/>from any device]
     H --> C
 
     F --> I{Responder scans QR<br/>at the scene}
@@ -55,20 +56,35 @@ flowchart TD
    - **If the responder's phone has signal**, the same QR also opens the full Emergency Mode page — live location, nearby hospitals, one-tap emergency dialing, and the AI summary.
 4. **Managing profiles** (editing details, adding family members, viewing the AI summary again) always stays behind your own sign-in — only the emergency snapshot is public.
 
+## Environment variables
+
+Copy `.env.example` to `.env` and fill in:
+
+| Variable         | What it is |
+| ---------------- | ---------- |
+| `MONGODB_URI`    | MongoDB connection string. Free option: a MongoDB Atlas M0 cluster (Atlas → Connect → Drivers). Allow your deployment's IPs under Network Access (for Vercel, `0.0.0.0/0` is the usual setting). |
+| `MONGODB_DB`     | Optional. Database name, defaults to `medivault`. |
+| `JWT_SECRET`     | Random string, **at least 32 characters**, used to sign session cookies. Generate one with `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`. Changing it signs everyone out. |
+| `GEMINI_API_KEY` | Optional. Only needed for the AI report summary (see below). |
+
 ## Run locally
+
+The app now has a real backend, and plain `npm run dev` does **not** run
+the `api/` functions. Use the Vercel CLI instead — it serves the frontend
+and the API together:
 
 ```
 npm install
-npm run dev
+npm install -g vercel
+vercel dev
 ```
 
-Opens at `http://localhost:5173`. First run: you'll land on **Create your
-MediVault ID** — a 3-step signup (account → your medical details →
-optional report upload). Finishing it logs you straight into the
-dashboard. Next time you open the app, you'll land on **Sign in** instead
-(your account persists in this browser). Open any profile to see a real
-QR code pointing at `http://localhost:5173/emergency/<token>` — open
-that link in a new tab to see the public responder view.
+Open the URL it prints (usually `http://localhost:3000`). First run:
+you'll land on **Create your MediVault ID** — a 3-step signup (account →
+your medical details → optional report upload). Finishing it logs you
+straight into the dashboard. Open any profile to see a real QR code
+pointing at `<your-url>/emergency/<token>` — open that link in a private
+window (no login) to see the public responder view.
 
 ## Deploy to Vercel (so the QR opens a real, public link)
 
@@ -77,7 +93,9 @@ that link in a new tab to see the public responder view.
 2. Go to https://vercel.com → **Add New → Project** → import the repo.
    Framework preset: **Vite** (auto-detected). Leave build command
    (`vite build`) and output directory (`dist`) as default.
-3. Deploy. Vercel gives you a URL like `https://medivault-xyz.vercel.app`.
+3. Before deploying, add `MONGODB_URI`, `JWT_SECRET` (and optionally
+   `GEMINI_API_KEY`) under **Settings → Environment Variables**.
+   Deploy. Vercel gives you a URL like `https://medivault-xyz.vercel.app`.
 4. **CLI alternative** (no GitHub needed):
    ```
    npm install -g vercel
@@ -91,15 +109,20 @@ that link in a new tab to see the public responder view.
 
 ## Signing in and accounts — how it actually works
 
-- Your account (name, email, phone, password) and every family profile
-  you add are stored in **this browser's `localStorage`**, hashed
-  password included (SHA-256 — good enough to keep a casual look from
-  working, not a substitute for a real backend's auth).
-- That means: same phone, same browser → you stay signed in and your
-  data is there. A different device → it's a fresh install, no account
-  yet, because there's no shared server behind it.
-- "Sign out" clears just the session flag — your account and profiles
-  stay saved, so signing back in picks up right where you left off.
+- Accounts and family profiles live in MongoDB. Passwords are hashed
+  with bcrypt on the server; the hash never leaves it.
+- Signing in sets a signed session cookie (`HttpOnly`, `SameSite=Lax`,
+  `Secure` in production, 7-day expiry), so page scripts can't read it.
+  Five wrong passwords lock an account for 15 minutes.
+- Sign in from any device and your profiles are there. "Sign out" clears
+  the session cookie.
+- Every profile has its own random 24-character emergency token. The
+  public `/api/emergency?token=…` endpoint returns only what a responder
+  needs (blood group, allergies, conditions, medications, emergency
+  contact, AI summary) — never your email, phone, or other profiles.
+  Removing a profile immediately kills its link.
+- The service worker never caches `/api/*`, so private data isn't kept in
+  the browser's offline cache.
 
 ## Installing on Android (and iOS) as a real app
 
@@ -113,51 +136,50 @@ Share sheet.
 
 The "Generate AI summary" button (in signup step 3, and again from any
 profile's dashboard) calls a serverless function (`api/summarize.js`)
-that talks to Anthropic's API. Your API key must live on the server,
+that talks to Google's Gemini API. Your API key must live on the server,
 never in the browser:
 
-1. Get a key from https://console.anthropic.com (Settings → API Keys).
+1. Get a free key from https://aistudio.google.com/apikey.
 2. In your Vercel project → **Settings → Environment Variables**, add:
-   - Name: `ANTHROPIC_API_KEY`
+   - Name: `GEMINI_API_KEY`
    - Value: your key
    - Environment: Production (and Preview, if you want it there too)
 3. Redeploy (Vercel → Deployments → ⋯ → Redeploy) so the function picks
    up the new variable.
 
 Without this key set, the upload button still works but shows a message
-telling you the key isn't configured — it won't crash the app.
+telling you the key isn't configured — it won't crash the app. Locally,
+`vercel dev` reads it from your `.env` file.
 
-**Testing the AI summary locally:** plain `npm run dev` does not run the
-`api/` serverless function (that's a Vercel feature). To test it on your
-machine, install the Vercel CLI and run `vercel dev` instead — it emulates
-both the frontend and the function together, reading `ANTHROPIC_API_KEY`
-from a local `.env` file (see `.env.example`).
+## Known limitations
 
-## Important limitation — read before demoing
-
-This MVP keeps your account and family data in the browser's
-`localStorage`, not in a shared database. That means:
-
-- Signing in and scanning a QR **on the same phone/browser** works
-  perfectly — data is right there.
-- Signing in from a **different device** starts a brand-new account
-  (nothing to sign into yet), and scanning a QR from a different device
-  shows a friendly "not found on this device" screen.
-
-For real multi-device accounts and cross-device QR resolution, the next
-step is a proper backend + database (Node/Express + MongoDB, matching
-the original architecture). Happy to build that next if you want to take
-this past the current stage.
+- Medical details are stored as plain fields in MongoDB (Atlas encrypts
+  the disk at rest, but there is no field-level encryption). Treat this
+  as a prototype and don't put real patients' data in it without a
+  proper security and privacy review.
+- `/api/summarize` is not tied to a login (signup step 3 runs before the
+  account exists), so anyone could call it and use your Gemini quota.
+  Add rate limiting or move report upload after account creation before
+  heavy use.
+- Emergency tokens can't be rotated yet; removing the profile is the only
+  way to invalidate a QR.
+- Profiles created before the backend existed lived only in the browser's
+  `localStorage` and are not migrated — re-create them after signing up.
 
 ## Project structure
 
 ```
-index.html            entry HTML + PWA meta tags
-public/manifest.json   PWA manifest (installable on Android/iOS)
-public/sw.js            minimal service worker (app-shell caching)
+index.html              entry HTML + PWA meta tags
+public/manifest.json    PWA manifest (installable on Android/iOS)
+public/sw.js            service worker (app-shell caching; never caches /api)
 public/icon-*.png       app icons
 src/main.jsx            React bootstrap + service worker registration
 src/App.jsx             all UI: signup wizard, login, dashboard, profile+QR, uploads, responder view
-api/summarize.js        serverless function → Anthropic API (report → summary)
+src/styles.css          auth screens styling
+api/auth.js             signup / login / logout / current session
+api/members.js          family profiles: list, create, update, delete
+api/emergency.js        public QR lookup by token (responder-safe fields only)
+api/summarize.js        serverless function → Gemini API (report → summary)
+api/_lib/               shared helpers: db connection, sessions, validation
 vercel.json             routes /emergency/:token to the SPA, leaves /api alone
 ```
