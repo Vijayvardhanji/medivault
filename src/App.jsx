@@ -25,44 +25,47 @@ const TOKENS = {
 const serif = `'Iowan Old Style', 'Palatino Linotype', Georgia, 'Times New Roman', serif`;
 const sans = `-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif`;
 
-const ACCOUNT_KEY = "medivault_account_v2";
-const SESSION_KEY = "medivault_session_v2";
-
 const HOSPITALS = [
   { name: "Yashoda Super Speciality Hospital", distance: "1.8 km" },
   { name: "Santosh Medical College & Hospital", distance: "3.2 km" },
   { name: "Max Hospital, Vaishali", distance: "4.6 km" },
 ];
 
-/* ---------------------------- storage + auth helpers ---------------------------- */
+/* ---------------------------- API + validation helpers ---------------------------- */
 
-function randomToken() {
-  return Array.from({ length: 12 }, () =>
-    "abcdefghijklmnopqrstuvwxyz0123456789"[Math.floor(Math.random() * 36)]
-  ).join("");
-}
+const MIN_PASSWORD = 8;
 
-async function hashPassword(password) {
-  const bytes = new TextEncoder().encode(password);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function loadAccount() {
+// Thin fetch wrapper for the serverless API. The session lives in an HttpOnly
+// cookie set by the server, so there is no token handling here.
+async function api(path, { method = "GET", body } = {}) {
+  let res;
   try {
-    const raw = localStorage.getItem(ACCOUNT_KEY);
-    return raw ? JSON.parse(raw) : null;
+    res = await fetch(path, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      credentials: "same-origin",
+    });
   } catch (e) {
-    return null;
+    throw new Error("Can't reach the server. Check your internet connection.");
   }
-}
-function saveAccount(account) {
+  let json;
   try {
-    localStorage.setItem(ACCOUNT_KEY, JSON.stringify(account));
+    json = await res.json();
   } catch (e) {
-    // Storage full or unavailable — account stays in memory for this session only.
+    throw new Error(
+      "The server API isn't available here. Use the deployed site, or run `vercel dev` " +
+      "(not `npm run dev`) locally. See README."
+    );
   }
+  if (!res.ok) {
+    const err = new Error(json?.error || "Request failed");
+    err.status = res.status;
+    throw err;
+  }
+  return json;
 }
+
 function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
@@ -258,18 +261,19 @@ function memberToForm(member) {
     contactName: member.contacts[0]?.name || "", contactPhone: member.contacts[0]?.phone || "",
   };
 }
-function formToMember(form, existing) {
+// Builds the payload sent to the server. The server assigns the id and the
+// emergency token, and fills in "None reported" placeholders for empty lists.
+const splitList = (s) => (s ? s.split(",").map((x) => x.trim()).filter(Boolean) : []);
+function formToMember(form) {
   return {
-    ...(existing || {}),
-    id: existing?.id || "m" + Date.now(),
-    name: form.name.trim(), relation: form.relation.trim(), age: form.age || "—",
+    name: form.name.trim(), relation: form.relation.trim(), age: form.age.trim(),
     gender: form.gender, bloodGroup: form.bloodGroup,
-    allergies: form.allergies ? form.allergies.split(",").map((s) => s.trim()).filter(Boolean) : ["None reported"],
-    conditions: form.conditions ? form.conditions.split(",").map((s) => s.trim()).filter(Boolean) : ["None reported"],
-    medications: form.medications ? form.medications.split(",").map((s) => s.trim()).filter(Boolean) : ["None"],
-    contacts: form.contactName ? [{ name: form.contactName.trim(), phone: form.contactPhone.trim() }] : [],
-    token: existing?.token || randomToken(),
-    aiSummary: existing?.aiSummary ?? null,
+    allergies: splitList(form.allergies),
+    conditions: splitList(form.conditions),
+    medications: splitList(form.medications),
+    contacts: form.contactName.trim()
+      ? [{ name: form.contactName.trim(), phone: form.contactPhone.trim() }]
+      : [],
   };
 }
 
@@ -307,7 +311,20 @@ function MemberFieldsForm({ form, setForm, showRelation = true }) {
 
 function MemberFormModal({ title, initial, onClose, onSave }) {
   const [form, setForm] = useState(initial ? memberToForm(initial) : emptyMemberForm());
-  const canSave = form.name.trim() && form.relation.trim();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const canSave = form.name.trim() && form.relation.trim() && !saving;
+
+  // onSave may be async; the modal stays open and shows the error if it fails.
+  const handleSave = async () => {
+    setSaving(true); setError("");
+    try {
+      await onSave(formToMember(form));
+    } catch (e) {
+      setError(e.message);
+      setSaving(false);
+    }
+  };
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(15,42,46,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, padding: 16 }}>
       <div style={{ background: TOKENS.panel, borderRadius: 18, width: "100%", maxWidth: 460, maxHeight: "88vh", overflowY: "auto", padding: 26 }}>
@@ -316,8 +333,9 @@ function MemberFormModal({ title, initial, onClose, onSave }) {
           <button onClick={onClose} aria-label="Close" style={{ background: "none", border: "none", cursor: "pointer", color: TOKENS.muted, padding: 4 }}><X size={20} /></button>
         </div>
         <MemberFieldsForm form={form} setForm={setForm} />
-        <Button full icon={Check} disabled={!canSave} style={{ marginTop: 4 }} onClick={() => onSave(formToMember(form, initial))}>
-          Save profile
+        {error && <div style={{ background: TOKENS.coralSoft, color: TOKENS.coral, borderRadius: 10, padding: 12, fontSize: 12.5, marginBottom: 12, lineHeight: 1.5 }} role="alert">{error}</div>}
+        <Button full icon={saving ? Loader2 : Check} disabled={!canSave} style={{ marginTop: 4 }} onClick={handleSave}>
+          {saving ? "Saving…" : "Save profile"}
         </Button>
       </div>
     </div>
@@ -356,7 +374,7 @@ async function callSummarizeApi(base64, mediaType) {
   } catch (e) {
     throw new Error(
       "AI summary isn't available here yet. This feature only runs after deploying to Vercel " +
-      "(with ANTHROPIC_API_KEY set) — or locally via `vercel dev` instead of `npm run dev`. See README."
+      "(with GEMINI_API_KEY set) — or locally via `vercel dev` instead of `npm run dev`. See README."
     );
   }
   if (!res.ok) throw new Error(json.error || "Summarization failed");
@@ -375,7 +393,7 @@ function DocumentsPanel({ onSummaryReady }) {
       const base64 = await fileToBase64(file);
       setStatus("summarizing");
       const summary = await callSummarizeApi(base64, file.type || "application/octet-stream");
-      onSummaryReady(summary);
+      await onSummaryReady(summary); // saves to the server; throws if that fails
       setStatus("done");
     } catch (e) {
       setError(e.message);
@@ -435,6 +453,17 @@ function DocumentsPanel({ onSummaryReady }) {
 function MemberDetail({ member, onBack, onUpdate, onRemove }) {
   const [editing, setEditing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState("");
+  const handleRemove = async () => {
+    setRemoving(true); setRemoveError("");
+    try {
+      await onRemove(member.id);
+    } catch (e) {
+      setRemoveError(e.message);
+      setRemoving(false);
+    }
+  };
   const publicUrl = `${window.location.origin}/emergency/${member.token}`;
   const qrPayload = buildOfflineQrPayload(member, publicUrl);
 
@@ -471,7 +500,7 @@ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
         </div>
       </div>
 
-      <DocumentsPanel onSummaryReady={(summary) => onUpdate({ ...member, aiSummary: summary })} />
+      <DocumentsPanel onSummaryReady={(summary) => onUpdate(member.id, { aiSummary: summary })} />
 
       {member.aiSummary && (
         <div style={{ background: TOKENS.tealSoft, borderRadius: 12, padding: 16, marginTop: 12 }}>
@@ -490,9 +519,10 @@ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
         ) : (
           <div style={{ background: TOKENS.coralSoft, borderRadius: 10, padding: 14 }}>
             <div style={{ fontSize: 13, color: TOKENS.ink, marginBottom: 10 }}>Remove {member.name}&rsquo;s profile? This can&rsquo;t be undone.</div>
+            {removeError && <div style={{ fontSize: 12.5, color: TOKENS.coral, marginBottom: 10 }} role="alert">{removeError}</div>}
             <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
-              <Button variant="ghost" onClick={() => setConfirmRemove(false)}>Cancel</Button>
-              <Button variant="danger" icon={Trash2} onClick={() => onRemove(member.id)}>Yes, remove</Button>
+              <Button variant="ghost" disabled={removing} onClick={() => setConfirmRemove(false)}>Cancel</Button>
+              <Button variant="danger" icon={removing ? Loader2 : Trash2} disabled={removing} onClick={handleRemove}>{removing ? "Removing…" : "Yes, remove"}</Button>
             </div>
           </div>
         )}
@@ -501,7 +531,7 @@ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
       {editing && (
         <MemberFormModal
           title="Edit profile" initial={member} onClose={() => setEditing(false)}
-          onSave={(updated) => { onUpdate(updated); setEditing(false); }}
+          onSave={async (payload) => { await onUpdate(member.id, payload); setEditing(false); }}
         />
       )}
     </div>
@@ -598,20 +628,50 @@ function EmergencyView({ member }) {
   );
 }
 
-function EmergencyNotFound() {
+function EmergencyMessage({ title, children, loading }) {
   return (
     <div style={{ minHeight: "100%", background: TOKENS.paper, fontFamily: sans, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
       <div style={{ maxWidth: 420, textAlign: "center" }}>
-        <ShieldCheck size={30} color={TOKENS.muted} style={{ marginBottom: 12 }} />
-        <div style={{ fontFamily: serif, fontSize: 21, color: TOKENS.ink, marginBottom: 8 }}>Emergency ID not found on this device</div>
-        <p style={{ fontSize: 13.5, color: TOKENS.muted, lineHeight: 1.6 }}>
-          This profile lives in the browser that created it. Scanning from the same phone/browser
-          it was made on will work. Making this resolve from any device needs a shared backend +
-          database — the next build phase.
-        </p>
+        {loading
+          ? <Loader2 size={30} color={TOKENS.muted} style={{ marginBottom: 12 }} className="mv-spin" />
+          : <ShieldCheck size={30} color={TOKENS.muted} style={{ marginBottom: 12 }} />}
+        <div style={{ fontFamily: serif, fontSize: 21, color: TOKENS.ink, marginBottom: 8 }}>{title}</div>
+        {children && <p style={{ fontSize: 13.5, color: TOKENS.muted, lineHeight: 1.6 }}>{children}</p>}
       </div>
     </div>
   );
+}
+
+// Public page opened from the QR link. Loads the profile from the server, so it
+// works from any phone — no login, and only the responder-safe fields come back.
+function EmergencyRoute({ token }) {
+  const [state, setState] = useState({ status: "loading", member: null });
+
+  useEffect(() => {
+    let cancelled = false;
+    api(`/api/emergency?token=${encodeURIComponent(token)}`)
+      .then(({ member }) => !cancelled && setState({ status: "ready", member }))
+      .catch((e) => !cancelled && setState({ status: e.status === 404 ? "notfound" : "error", member: null }));
+    return () => { cancelled = true; };
+  }, [token]);
+
+  if (state.status === "loading") return <EmergencyMessage title="Loading Emergency ID…" loading />;
+  if (state.status === "notfound") {
+    return (
+      <EmergencyMessage title="Emergency ID not found">
+        This link doesn&rsquo;t match any MediVault profile. It may have been removed by its owner.
+      </EmergencyMessage>
+    );
+  }
+  if (state.status === "error") {
+    return (
+      <EmergencyMessage title="Couldn't load this Emergency ID">
+        Check your internet connection and try again. If you scanned a MediVault QR code, the
+        critical details are also written as plain text inside the code itself.
+      </EmergencyMessage>
+    );
+  }
+  return <EmergencyView member={state.member} />;
 }
 
 function ActionTile({ icon: Icon, label, sub, urgent }) {
@@ -655,7 +715,7 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
     if (!account.fullName.trim()) errs.fullName = "Enter your full name";
     if (!isValidEmail(account.email)) errs.email = "Enter a valid email address";
     if (!account.phone.trim() || account.phone.trim().length < 7) errs.phone = "Enter a valid phone number";
-    if (account.password.length < 6) errs.password = "At least 6 characters";
+    if (account.password.length < MIN_PASSWORD) errs.password = `At least ${MIN_PASSWORD} characters`;
     if (account.confirm !== account.password) errs.confirm = "Passwords don't match";
     setAccountErrors(errs);
     return Object.keys(errs).length === 0;
@@ -686,18 +746,19 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
   const finish = async () => {
     setSubmitting(true); setSubmitError("");
     try {
-      const passwordHash = await hashPassword(account.password);
-      const selfMember = formToMember({ ...memberForm, name: account.fullName, relation: "Self" }, null);
+      const selfMember = formToMember({ ...memberForm, name: account.fullName, relation: "Self" });
       selfMember.aiSummary = pendingSummary;
-      const newAccount = {
-        fullName: account.fullName.trim(), email: account.email.trim().toLowerCase(),
-        phone: account.phone.trim(), passwordHash, members: [selfMember],
-      };
-      saveAccount(newAccount);
-      localStorage.setItem(SESSION_KEY, "1");
+      const newAccount = await api("/api/auth?action=signup", {
+        method: "POST",
+        body: {
+          fullName: account.fullName.trim(), email: account.email.trim(),
+          phone: account.phone.trim(), password: account.password, member: selfMember,
+        },
+      });
       onComplete(newAccount);
     } catch (e) {
-      setSubmitError("Couldn't create your account on this device. Try again.");
+      setSubmitError(e.message || "Couldn't create your account. Try again.");
+      if (e.status === 409) setStep(0); // email already registered — back to the account step
     } finally {
       setSubmitting(false);
     }
@@ -790,7 +851,7 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
               <LabeledInput label="Full name" placeholder="Enter your full name" autoComplete="name" value={account.fullName} onChange={setAccField("fullName")} error={accountErrors.fullName} />
               <LabeledInput label="Email address" type="email" placeholder="you@example.com" autoComplete="email" value={account.email} onChange={setAccField("email")} error={accountErrors.email} />
               <LabeledInput label="Phone number" type="tel" placeholder="+91 XXXXX XXXXX" autoComplete="tel" value={account.phone} onChange={setAccField("phone")} error={accountErrors.phone} />
-              <PasswordInput label="Create password" placeholder="At least 6 characters" value={account.password} onChange={setAccField("password")} error={accountErrors.password} />
+              <PasswordInput label="Create password" placeholder={`At least ${MIN_PASSWORD} characters`} value={account.password} onChange={setAccField("password")} error={accountErrors.password} />
               <PasswordInput label="Confirm password" placeholder="Enter your password again" value={account.confirm} onChange={setAccField("confirm")} error={accountErrors.confirm} />
             </>
           )}
@@ -798,7 +859,7 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
           {step === 1 && (
             <>
               <p className="mv-auth-helper">
-                These details form your Emergency ID. Enter accurate information and only include details you are comfortable storing in this browser.
+                These details form your Emergency ID. Enter accurate information and only include details you are comfortable saving to your account.
               </p>
               <MemberFieldsForm form={memberForm} setForm={setMemberForm} showRelation={false} />
             </>
@@ -856,7 +917,7 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
         </div>
         <div className="mv-auth-privacy">
           <ShieldCheck size={14} />
-          <span>Account and profiles are currently stored in this browser only.</span>
+          <span>Your account is saved online so your Emergency ID works on any device. Passwords are stored hashed.</span>
         </div>
       </section>
     </div>
@@ -873,18 +934,16 @@ function LoginScreen({ onLoggedIn, onSwitchToSignup }) {
 
   const handleSubmit = async () => {
     setError("");
-    const account = loadAccount();
-    if (!account) { setError("No MediVault ID found on this device yet — create one below."); return; }
     if (!isValidEmail(email)) { setError("Enter a valid email address"); return; }
+    if (!password) { setError("Enter your password"); return; }
     setSubmitting(true);
     try {
-      const hash = await hashPassword(password);
-      if (email.trim().toLowerCase() !== account.email || hash !== account.passwordHash) {
-        setError("Email or password doesn't match this device's MediVault ID.");
-        return;
-      }
-      localStorage.setItem(SESSION_KEY, "1");
+      const account = await api("/api/auth?action=login", {
+        method: "POST", body: { email: email.trim(), password },
+      });
       onLoggedIn(account);
+    } catch (e) {
+      setError(e.message);
     } finally {
       setSubmitting(false);
     }
@@ -935,47 +994,62 @@ export default function App() {
     return m ? { name: "emergency", token: m[1] } : { name: "app" };
   });
 
-  const [account, setAccount] = useState(loadAccount);
-  const [authScreen, setAuthScreen] = useState(() => (loadAccount() ? "login" : "signup"));
-  const [loggedIn, setLoggedIn] = useState(() => Boolean(loadAccount()) && localStorage.getItem(SESSION_KEY) === "1");
+  // account === null means signed out. `booting` is true until the first
+  // session check finishes, so a signed-in user doesn't see a login flash.
+  const [account, setAccount] = useState(null);
+  const [booting, setBooting] = useState(route.name !== "emergency");
+  const [authScreen, setAuthScreen] = useState("signup");
   const [screen, setScreen] = useState("dashboard");
   const [activeId, setActiveId] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
 
+  const loggedIn = Boolean(account);
   const members = account?.members || [];
 
-  const persistAccount = useCallback((next) => {
-    setAccount(next);
-    saveAccount(next);
+  useEffect(() => {
+    if (route.name === "emergency") return;
+    let cancelled = false;
+    api("/api/auth?action=me")
+      .then(({ account: acc }) => {
+        if (cancelled) return;
+        if (acc) setAccount(acc);
+      })
+      .catch(() => {}) // offline / API unavailable: fall through to the sign-in screens
+      .finally(() => !cancelled && setBooting(false));
+    return () => { cancelled = true; };
+  }, [route.name]);
+
+  // Each of these talks to the server first and only then updates local state,
+  // so the screen never shows data that failed to save. Errors propagate to
+  // the caller (modal / panel), which displays them.
+  const updateMember = useCallback(async (id, patch) => {
+    const { member } = await api(`/api/members?id=${encodeURIComponent(id)}`, { method: "PUT", body: patch });
+    setAccount((a) => a && { ...a, members: a.members.map((m) => (m.id === id ? member : m)) });
   }, []);
 
-  const updateMember = useCallback((updated) => {
-    if (!account) return;
-    persistAccount({ ...account, members: account.members.map((m) => (m.id === updated.id ? updated : m)) });
-  }, [account, persistAccount]);
+  const addMember = useCallback(async (payload) => {
+    const { member } = await api("/api/members", { method: "POST", body: payload });
+    setAccount((a) => a && { ...a, members: [...a.members, member] });
+  }, []);
 
-  const addMember = useCallback((newMember) => {
-    if (!account) return;
-    persistAccount({ ...account, members: [...account.members, newMember] });
-  }, [account, persistAccount]);
-
-  const removeMember = useCallback((id) => {
-    if (!account) return;
-    persistAccount({ ...account, members: account.members.filter((m) => m.id !== id) });
+  const removeMember = useCallback(async (id) => {
+    await api(`/api/members?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+    setAccount((a) => a && { ...a, members: a.members.filter((m) => m.id !== id) });
     setScreen("dashboard");
-  }, [account, persistAccount]);
+  }, []);
 
-  if (route.name === "emergency") {
-    const acc = loadAccount();
-    const member = acc?.members.find((m) => m.token === route.token);
-    return member ? <EmergencyView member={member} /> : <EmergencyNotFound />;
-  }
+  if (route.name === "emergency") return <EmergencyRoute token={route.token} />;
 
   const activeMember = members.find((m) => m.id === activeId);
 
-  const handleSignOut = () => {
-    localStorage.removeItem(SESSION_KEY);
-    setLoggedIn(false);
+  const handleSignOut = async () => {
+    try {
+      await api("/api/auth?action=logout", { method: "POST" });
+    } catch (e) {
+      // Even if the request failed, drop the local view; the cookie expires on its own.
+    }
+    setAccount(null);
+    setActiveId(null);
     setAuthScreen("login");
     setScreen("dashboard");
   };
@@ -997,16 +1071,22 @@ export default function App() {
           )}
         </header>
 
-        {!loggedIn && authScreen === "signup" && (
+        {booting && (
+          <div style={{ display: "flex", justifyContent: "center", padding: 60 }}>
+            <Loader2 size={26} color={TOKENS.muted} className="mv-spin" aria-label="Loading" />
+          </div>
+        )}
+
+        {!booting && !loggedIn && authScreen === "signup" && (
           <SignupWizard
-            onComplete={(newAccount) => { setAccount(newAccount); setLoggedIn(true); setScreen("dashboard"); }}
+            onComplete={(newAccount) => { setAccount(newAccount); setScreen("dashboard"); }}
             onSwitchToLogin={() => setAuthScreen("login")}
           />
         )}
 
-        {!loggedIn && authScreen === "login" && (
+        {!booting && !loggedIn && authScreen === "login" && (
           <LoginScreen
-            onLoggedIn={(acc) => { setAccount(acc); setLoggedIn(true); setScreen("dashboard"); }}
+            onLoggedIn={(acc) => { setAccount(acc); setScreen("dashboard"); }}
             onSwitchToSignup={() => setAuthScreen("signup")}
           />
         )}
@@ -1047,7 +1127,7 @@ export default function App() {
             title="Add family member"
             initial={null}
             onClose={() => setShowAdd(false)}
-            onSave={(newMember) => { addMember(newMember); setShowAdd(false); }}
+            onSave={async (payload) => { await addMember(payload); setShowAdd(false); }}
           />
         )}
       </div>

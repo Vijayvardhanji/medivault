@@ -1,0 +1,1670 @@
+diff --git a/.env.example b/.env.example
+index 53c1030..152ed22 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1 +1,11 @@
+-ANTHROPIC_API_KEY=sk-ant-...
++# MongoDB connection string (e.g. a free MongoDB Atlas M0 cluster)
++MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority
++# Optional, defaults to "medivault"
++MONGODB_DB=medivault
++
++# Random secret, at least 32 characters, used to sign session cookies:
++#   node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
++JWT_SECRET=replace-me-with-a-long-random-string
++
++# Optional: only needed for the AI report summary (https://aistudio.google.com/apikey)
++GEMINI_API_KEY=
+diff --git a/README.md b/README.md
+index 254f819..f083f22 100644
+--- a/README.md
++++ b/README.md
+@@ -13,11 +13,12 @@ Full profile management stays behind your own sign-in.
+ | Layer          | Technology |
+ | -------------- | ---------- |
+ | **Frontend**   | React + Vite |
+-| **Styling**    | Tailwind CSS |
+-| **Storage**    | Browser `localStorage` (accounts, family profiles, sessions) |
+-| **Auth**       | Password hashing via SHA-256 (client-side) |
++| **Styling**    | Inline styles + `src/styles.css` |
++| **Backend**    | Vercel serverless functions (`api/`) |
++| **Database**   | MongoDB (Atlas) — users and family profiles |
++| **Auth**       | bcrypt-hashed passwords, signed JWT in an HttpOnly session cookie, login lockout after repeated failures |
+ | **QR Code**    | Generated client-side, encodes emergency data + link |
+-| **AI Summary** | Anthropic API, called via a Vercel serverless function (`api/summarize.js`) |
++| **AI Summary** | Google Gemini API, called via a Vercel serverless function (`api/summarize.js`) |
+ | **PWA**        | `manifest.json` + service worker — installable on Android/iOS |
+ | **Hosting**    | Vercel |
+ 
+@@ -35,7 +36,7 @@ flowchart TD
+     C --> E[Open a profile]
+     E --> F[Real QR code generated<br/>encodes data + emergency link]
+ 
+-    G[Returning user opens app] --> H[Sign in<br/>account persists in this browser]
++    G[Returning user opens app] --> H[Sign in<br/>from any device]
+     H --> C
+ 
+     F --> I{Responder scans QR<br/>at the scene}
+@@ -55,20 +56,35 @@ flowchart TD
+    - **If the responder's phone has signal**, the same QR also opens the full Emergency Mode page — live location, nearby hospitals, one-tap emergency dialing, and the AI summary.
+ 4. **Managing profiles** (editing details, adding family members, viewing the AI summary again) always stays behind your own sign-in — only the emergency snapshot is public.
+ 
++## Environment variables
++
++Copy `.env.example` to `.env` and fill in:
++
++| Variable         | What it is |
++| ---------------- | ---------- |
++| `MONGODB_URI`    | MongoDB connection string. Free option: a MongoDB Atlas M0 cluster (Atlas → Connect → Drivers). Allow your deployment's IPs under Network Access (for Vercel, `0.0.0.0/0` is the usual setting). |
++| `MONGODB_DB`     | Optional. Database name, defaults to `medivault`. |
++| `JWT_SECRET`     | Random string, **at least 32 characters**, used to sign session cookies. Generate one with `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`. Changing it signs everyone out. |
++| `GEMINI_API_KEY` | Optional. Only needed for the AI report summary (see below). |
++
+ ## Run locally
+ 
++The app now has a real backend, and plain `npm run dev` does **not** run
++the `api/` functions. Use the Vercel CLI instead — it serves the frontend
++and the API together:
++
+ ```
+ npm install
+-npm run dev
++npm install -g vercel
++vercel dev
+ ```
+ 
+-Opens at `http://localhost:5173`. First run: you'll land on **Create your
+-MediVault ID** — a 3-step signup (account → your medical details →
+-optional report upload). Finishing it logs you straight into the
+-dashboard. Next time you open the app, you'll land on **Sign in** instead
+-(your account persists in this browser). Open any profile to see a real
+-QR code pointing at `http://localhost:5173/emergency/<token>` — open
+-that link in a new tab to see the public responder view.
++Open the URL it prints (usually `http://localhost:3000`). First run:
++you'll land on **Create your MediVault ID** — a 3-step signup (account →
++your medical details → optional report upload). Finishing it logs you
++straight into the dashboard. Open any profile to see a real QR code
++pointing at `<your-url>/emergency/<token>` — open that link in a private
++window (no login) to see the public responder view.
+ 
+ ## Deploy to Vercel (so the QR opens a real, public link)
+ 
+@@ -77,7 +93,9 @@ that link in a new tab to see the public responder view.
+ 2. Go to https://vercel.com → **Add New → Project** → import the repo.
+    Framework preset: **Vite** (auto-detected). Leave build command
+    (`vite build`) and output directory (`dist`) as default.
+-3. Deploy. Vercel gives you a URL like `https://medivault-xyz.vercel.app`.
++3. Before deploying, add `MONGODB_URI`, `JWT_SECRET` (and optionally
++   `GEMINI_API_KEY`) under **Settings → Environment Variables**.
++   Deploy. Vercel gives you a URL like `https://medivault-xyz.vercel.app`.
+ 4. **CLI alternative** (no GitHub needed):
+    ```
+    npm install -g vercel
+@@ -91,15 +109,20 @@ that link in a new tab to see the public responder view.
+ 
+ ## Signing in and accounts — how it actually works
+ 
+-- Your account (name, email, phone, password) and every family profile
+-  you add are stored in **this browser's `localStorage`**, hashed
+-  password included (SHA-256 — good enough to keep a casual look from
+-  working, not a substitute for a real backend's auth).
+-- That means: same phone, same browser → you stay signed in and your
+-  data is there. A different device → it's a fresh install, no account
+-  yet, because there's no shared server behind it.
+-- "Sign out" clears just the session flag — your account and profiles
+-  stay saved, so signing back in picks up right where you left off.
++- Accounts and family profiles live in MongoDB. Passwords are hashed
++  with bcrypt on the server; the hash never leaves it.
++- Signing in sets a signed session cookie (`HttpOnly`, `SameSite=Lax`,
++  `Secure` in production, 7-day expiry), so page scripts can't read it.
++  Five wrong passwords lock an account for 15 minutes.
++- Sign in from any device and your profiles are there. "Sign out" clears
++  the session cookie.
++- Every profile has its own random 24-character emergency token. The
++  public `/api/emergency?token=…` endpoint returns only what a responder
++  needs (blood group, allergies, conditions, medications, emergency
++  contact, AI summary) — never your email, phone, or other profiles.
++  Removing a profile immediately kills its link.
++- The service worker never caches `/api/*`, so private data isn't kept in
++  the browser's offline cache.
+ 
+ ## Installing on Android (and iOS) as a real app
+ 
+@@ -113,51 +136,50 @@ Share sheet.
+ 
+ The "Generate AI summary" button (in signup step 3, and again from any
+ profile's dashboard) calls a serverless function (`api/summarize.js`)
+-that talks to Anthropic's API. Your API key must live on the server,
++that talks to Google's Gemini API. Your API key must live on the server,
+ never in the browser:
+ 
+-1. Get a key from https://console.anthropic.com (Settings → API Keys).
++1. Get a free key from https://aistudio.google.com/apikey.
+ 2. In your Vercel project → **Settings → Environment Variables**, add:
+-   - Name: `ANTHROPIC_API_KEY`
++   - Name: `GEMINI_API_KEY`
+    - Value: your key
+    - Environment: Production (and Preview, if you want it there too)
+ 3. Redeploy (Vercel → Deployments → ⋯ → Redeploy) so the function picks
+    up the new variable.
+ 
+ Without this key set, the upload button still works but shows a message
+-telling you the key isn't configured — it won't crash the app.
+-
+-**Testing the AI summary locally:** plain `npm run dev` does not run the
+-`api/` serverless function (that's a Vercel feature). To test it on your
+-machine, install the Vercel CLI and run `vercel dev` instead — it emulates
+-both the frontend and the function together, reading `ANTHROPIC_API_KEY`
+-from a local `.env` file (see `.env.example`).
+-
+-## Important limitation — read before demoing
+-
+-This MVP keeps your account and family data in the browser's
+-`localStorage`, not in a shared database. That means:
+-
+-- Signing in and scanning a QR **on the same phone/browser** works
+-  perfectly — data is right there.
+-- Signing in from a **different device** starts a brand-new account
+-  (nothing to sign into yet), and scanning a QR from a different device
+-  shows a friendly "not found on this device" screen.
+-
+-For real multi-device accounts and cross-device QR resolution, the next
+-step is a proper backend + database (Node/Express + MongoDB, matching
+-the original architecture). Happy to build that next if you want to take
+-this past the current stage.
++telling you the key isn't configured — it won't crash the app. Locally,
++`vercel dev` reads it from your `.env` file.
++
++## Known limitations
++
++- Medical details are stored as plain fields in MongoDB (Atlas encrypts
++  the disk at rest, but there is no field-level encryption). Treat this
++  as a prototype and don't put real patients' data in it without a
++  proper security and privacy review.
++- `/api/summarize` is not tied to a login (signup step 3 runs before the
++  account exists), so anyone could call it and use your Gemini quota.
++  Add rate limiting or move report upload after account creation before
++  heavy use.
++- Emergency tokens can't be rotated yet; removing the profile is the only
++  way to invalidate a QR.
++- Profiles created before the backend existed lived only in the browser's
++  `localStorage` and are not migrated — re-create them after signing up.
+ 
+ ## Project structure
+ 
+ ```
+-index.html            entry HTML + PWA meta tags
+-public/manifest.json   PWA manifest (installable on Android/iOS)
+-public/sw.js            minimal service worker (app-shell caching)
++index.html              entry HTML + PWA meta tags
++public/manifest.json    PWA manifest (installable on Android/iOS)
++public/sw.js            service worker (app-shell caching; never caches /api)
+ public/icon-*.png       app icons
+ src/main.jsx            React bootstrap + service worker registration
+ src/App.jsx             all UI: signup wizard, login, dashboard, profile+QR, uploads, responder view
+-api/summarize.js        serverless function → Anthropic API (report → summary)
++src/styles.css          auth screens styling
++api/auth.js             signup / login / logout / current session
++api/members.js          family profiles: list, create, update, delete
++api/emergency.js        public QR lookup by token (responder-safe fields only)
++api/summarize.js        serverless function → Gemini API (report → summary)
++api/_lib/               shared helpers: db connection, sessions, validation
+ vercel.json             routes /emergency/:token to the SPA, leaves /api alone
+ ```
+diff --git a/api/_lib/db.js b/api/_lib/db.js
+new file mode 100644
+index 0000000..5dc6786
+--- /dev/null
++++ b/api/_lib/db.js
+@@ -0,0 +1,41 @@
++// MongoDB connection, cached across warm serverless invocations.
++import { MongoClient } from "mongodb";
++
++const cache = (globalThis.__mediVaultMongo ||= {
++  client: null,
++  promise: null,
++  indexed: false,
++});
++
++export async function getDb() {
++  const uri = process.env.MONGODB_URI;
++  if (!uri) {
++    const err = new Error(
++      "MONGODB_URI is not set. Add it in your environment variables (see .env.example)."
++    );
++    err.status = 500;
++    throw err;
++  }
++
++  if (!cache.promise) {
++    cache.client = new MongoClient(uri, { maxPoolSize: 5 });
++    cache.promise = cache.client.connect().catch((e) => {
++      cache.promise = null;
++      cache.client = null;
++      throw e;
++    });
++  }
++  await cache.promise;
++
++  const db = cache.client.db(process.env.MONGODB_DB || "medivault");
++
++  if (!cache.indexed) {
++    await Promise.all([
++      db.collection("users").createIndex({ email: 1 }, { unique: true }),
++      db.collection("members").createIndex({ token: 1 }, { unique: true }),
++      db.collection("members").createIndex({ userId: 1 }),
++    ]);
++    cache.indexed = true;
++  }
++  return db;
++}
+diff --git a/api/_lib/http.js b/api/_lib/http.js
+new file mode 100644
+index 0000000..d3f22a5
+--- /dev/null
++++ b/api/_lib/http.js
+@@ -0,0 +1,55 @@
++// Small helpers shared by the serverless functions.
++
++export class HttpError extends Error {
++  constructor(status, message) {
++    super(message);
++    this.status = status;
++  }
++}
++
++// Wraps a handler: method allow-list + uniform JSON error responses.
++export function route(methods, fn) {
++  return async function handler(req, res) {
++    res.setHeader("Cache-Control", "no-store");
++    if (!methods.includes(req.method)) {
++      res.setHeader("Allow", methods.join(", "));
++      res.status(405).json({ error: "Method not allowed" });
++      return;
++    }
++    try {
++      await fn(req, res);
++    } catch (e) {
++      const status = e instanceof HttpError ? e.status : e.status || 500;
++      if (status >= 500) console.error(e);
++      res.status(status).json({
++        error: status >= 500 && !(e instanceof HttpError)
++          ? "Something went wrong on the server."
++          : e.message,
++      });
++    }
++  };
++}
++
++export function parseCookies(req) {
++  const out = {};
++  const header = req.headers.cookie || "";
++  for (const part of header.split(";")) {
++    const i = part.indexOf("=");
++    if (i < 0) continue;
++    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
++  }
++  return out;
++}
++
++export function body(req) {
++  const b = req.body;
++  if (!b) return {};
++  if (typeof b === "string") {
++    try {
++      return JSON.parse(b);
++    } catch {
++      throw new HttpError(400, "Invalid JSON body.");
++    }
++  }
++  return b;
++}
+diff --git a/api/_lib/members.js b/api/_lib/members.js
+new file mode 100644
+index 0000000..c60ddb9
+--- /dev/null
++++ b/api/_lib/members.js
+@@ -0,0 +1,104 @@
++// Validation + shaping for member (family profile) documents.
++import crypto from "node:crypto";
++import { HttpError } from "./http.js";
++
++export const BLOOD_GROUPS = ["O+", "O-", "A+", "A-", "B+", "B-", "AB+", "AB-"];
++export const GENDERS = ["Female", "Male", "Other"];
++export const MAX_MEMBERS_PER_USER = 20;
++
++// 24 hex chars = 96 bits from a CSPRNG. Alphanumeric, so it still matches the
++// /emergency/<token> route pattern used by the SPA.
++export function newEmergencyToken() {
++  return crypto.randomBytes(12).toString("hex");
++}
++
++const clean = (v, max) => String(v ?? "").trim().slice(0, max);
++
++function cleanList(v, max = 12, itemMax = 80) {
++  if (!Array.isArray(v)) return [];
++  return v.map((x) => clean(x, itemMax)).filter(Boolean).slice(0, max);
++}
++
++// Turns untrusted input into a safe member document body.
++// `partial` = only validate/return fields that were actually sent (for PUT).
++export function sanitizeMember(input, { partial = false } = {}) {
++  if (!input || typeof input !== "object") throw new HttpError(400, "Member data is required.");
++  const out = {};
++  const has = (k) => Object.prototype.hasOwnProperty.call(input, k);
++
++  if (!partial || has("name")) {
++    out.name = clean(input.name, 100);
++    if (!out.name) throw new HttpError(400, "Name is required.");
++  }
++  if (!partial || has("relation")) {
++    out.relation = clean(input.relation, 50) || "Self";
++  }
++  if (!partial || has("age")) {
++    out.age = clean(input.age, 3) || "—";
++  }
++  if (!partial || has("gender")) {
++    out.gender = GENDERS.includes(input.gender) ? input.gender : "Other";
++  }
++  if (!partial || has("bloodGroup")) {
++    if (!BLOOD_GROUPS.includes(input.bloodGroup)) {
++      throw new HttpError(400, "Choose a valid blood group.");
++    }
++    out.bloodGroup = input.bloodGroup;
++  }
++  if (!partial || has("allergies")) {
++    const l = cleanList(input.allergies);
++    out.allergies = l.length ? l : ["None reported"];
++  }
++  if (!partial || has("conditions")) {
++    const l = cleanList(input.conditions);
++    out.conditions = l.length ? l : ["None reported"];
++  }
++  if (!partial || has("medications")) {
++    const l = cleanList(input.medications);
++    out.medications = l.length ? l : ["None"];
++  }
++  if (!partial || has("contacts")) {
++    const contacts = Array.isArray(input.contacts) ? input.contacts : [];
++    out.contacts = contacts
++      .map((c) => ({ name: clean(c?.name, 100), phone: clean(c?.phone, 20) }))
++      .filter((c) => c.name)
++      .slice(0, 3);
++  }
++  if (has("aiSummary")) {
++    out.aiSummary = input.aiSummary == null ? null : clean(input.aiSummary, 1500) || null;
++  }
++  return out;
++}
++
++// Everything the owner sees.
++export function serializeMember(doc) {
++  return {
++    id: String(doc._id),
++    name: doc.name,
++    relation: doc.relation,
++    age: doc.age,
++    gender: doc.gender,
++    bloodGroup: doc.bloodGroup,
++    allergies: doc.allergies,
++    conditions: doc.conditions,
++    medications: doc.medications,
++    contacts: doc.contacts,
++    token: doc.token,
++    aiSummary: doc.aiSummary ?? null,
++  };
++}
++
++// What a stranger scanning the QR may see: no id, no owner info, no other members.
++export function serializePublicMember(doc) {
++  return {
++    name: doc.name,
++    age: doc.age,
++    gender: doc.gender,
++    bloodGroup: doc.bloodGroup,
++    allergies: doc.allergies,
++    conditions: doc.conditions,
++    medications: doc.medications,
++    contacts: doc.contacts,
++    aiSummary: doc.aiSummary ?? null,
++  };
++}
+diff --git a/api/_lib/session.js b/api/_lib/session.js
+new file mode 100644
+index 0000000..6bdb399
+--- /dev/null
++++ b/api/_lib/session.js
+@@ -0,0 +1,59 @@
++// Cookie-based session: a signed JWT in an HttpOnly cookie (not readable by
++// page JavaScript, so an XSS bug can't steal it).
++import jwt from "jsonwebtoken";
++import { HttpError, parseCookies } from "./http.js";
++
++const COOKIE = "mv_session";
++const MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days
++
++function secret() {
++  const s = process.env.JWT_SECRET;
++  if (!s || s.length < 32) {
++    throw new HttpError(
++      500,
++      "JWT_SECRET is missing or too short (use at least 32 random characters)."
++    );
++  }
++  return s;
++}
++
++function cookieString(value, maxAge) {
++  const parts = [
++    `${COOKIE}=${encodeURIComponent(value)}`,
++    "Path=/",
++    "HttpOnly",
++    "SameSite=Lax",
++    `Max-Age=${maxAge}`,
++  ];
++  if (process.env.VERCEL || process.env.NODE_ENV === "production") parts.push("Secure");
++  return parts.join("; ");
++}
++
++export function startSession(res, userId) {
++  const token = jwt.sign({ sub: String(userId) }, secret(), {
++    expiresIn: MAX_AGE_SECONDS,
++  });
++  res.setHeader("Set-Cookie", cookieString(token, MAX_AGE_SECONDS));
++}
++
++export function endSession(res) {
++  res.setHeader("Set-Cookie", cookieString("", 0));
++}
++
++// Returns the user id string, or null when there is no valid session.
++export function currentUserId(req) {
++  const token = parseCookies(req)[COOKIE];
++  if (!token) return null;
++  try {
++    return jwt.verify(token, secret()).sub || null;
++  } catch (e) {
++    if (e instanceof HttpError) throw e;
++    return null;
++  }
++}
++
++export function requireUserId(req) {
++  const id = currentUserId(req);
++  if (!id) throw new HttpError(401, "Please sign in.");
++  return id;
++}
+diff --git a/api/auth.js b/api/auth.js
+new file mode 100644
+index 0000000..3f55b0e
+--- /dev/null
++++ b/api/auth.js
+@@ -0,0 +1,130 @@
++// POST /api/auth?action=signup | login | logout     GET /api/auth?action=me
++import bcrypt from "bcryptjs";
++import { ObjectId } from "mongodb";
++import { getDb } from "./_lib/db.js";
++import { HttpError, body, route } from "./_lib/http.js";
++import { startSession, endSession, currentUserId } from "./_lib/session.js";
++import { newEmergencyToken, sanitizeMember, serializeMember } from "./_lib/members.js";
++
++const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
++const MIN_PASSWORD = 8;
++const MAX_FAILED = 5;
++const LOCK_MS = 15 * 60 * 1000;
++// Compared against when the email is unknown, so "no such user" and
++// "wrong password" take about the same time.
++const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", 10);
++
++function publicUser(user) {
++  return { fullName: user.fullName, email: user.email, phone: user.phone };
++}
++
++async function accountPayload(db, user) {
++  const members = await db
++    .collection("members")
++    .find({ userId: user._id })
++    .sort({ createdAt: 1 })
++    .toArray();
++  return { ...publicUser(user), members: members.map(serializeMember) };
++}
++
++async function signup(req, res, db) {
++  const b = body(req);
++  const fullName = String(b.fullName ?? "").trim().slice(0, 100);
++  const email = String(b.email ?? "").trim().toLowerCase().slice(0, 200);
++  const phone = String(b.phone ?? "").trim().slice(0, 20);
++  const password = String(b.password ?? "");
++
++  if (!fullName) throw new HttpError(400, "Enter your full name.");
++  if (!EMAIL_RE.test(email)) throw new HttpError(400, "Enter a valid email address.");
++  if (phone.length < 7) throw new HttpError(400, "Enter a valid phone number.");
++  if (password.length < MIN_PASSWORD || password.length > 200) {
++    throw new HttpError(400, `Password must be at least ${MIN_PASSWORD} characters.`);
++  }
++
++  const self = sanitizeMember({ ...b.member, name: fullName, relation: "Self" });
++  const passwordHash = await bcrypt.hash(password, 10);
++  const now = new Date();
++
++  let user;
++  try {
++    const r = await db.collection("users").insertOne({
++      fullName, email, phone, passwordHash,
++      failedLogins: 0, lockUntil: null, createdAt: now,
++    });
++    user = { _id: r.insertedId, fullName, email, phone };
++  } catch (e) {
++    if (e.code === 11000) throw new HttpError(409, "An account with this email already exists. Sign in instead.");
++    throw e;
++  }
++
++  await db.collection("members").insertOne({
++    ...self, userId: user._id, token: newEmergencyToken(), createdAt: now, updatedAt: now,
++  });
++
++  startSession(res, user._id);
++  res.status(201).json(await accountPayload(db, user));
++}
++
++async function login(req, res, db) {
++  const b = body(req);
++  const email = String(b.email ?? "").trim().toLowerCase();
++  const password = String(b.password ?? "");
++  const users = db.collection("users");
++  const user = EMAIL_RE.test(email) ? await users.findOne({ email }) : null;
++
++  if (user?.lockUntil && user.lockUntil > new Date()) {
++    throw new HttpError(429, "Too many failed attempts. Try again in a few minutes.");
++  }
++
++  const ok = await bcrypt.compare(password, user?.passwordHash || DUMMY_HASH);
++  if (!user || !ok) {
++    if (user) {
++      const failed = (user.failedLogins || 0) + 1;
++      await users.updateOne(
++        { _id: user._id },
++        { $set: failed >= MAX_FAILED
++            ? { failedLogins: 0, lockUntil: new Date(Date.now() + LOCK_MS) }
++            : { failedLogins: failed } }
++      );
++    }
++    throw new HttpError(401, "Email or password is incorrect.");
++  }
++
++  if (user.failedLogins || user.lockUntil) {
++    await users.updateOne({ _id: user._id }, { $set: { failedLogins: 0, lockUntil: null } });
++  }
++  startSession(res, user._id);
++  res.status(200).json(await accountPayload(db, user));
++}
++
++async function me(req, res, db) {
++  const id = currentUserId(req);
++  if (!id || !ObjectId.isValid(id)) {
++    res.status(200).json({ account: null });
++    return;
++  }
++  const user = await db.collection("users").findOne({ _id: new ObjectId(id) });
++  if (!user) {
++    endSession(res);
++    res.status(200).json({ account: null });
++    return;
++  }
++  res.status(200).json({ account: await accountPayload(db, user) });
++}
++
++export default route(["GET", "POST"], async (req, res) => {
++  const action = String(req.query?.action || "");
++
++  if (action === "logout") {
++    if (req.method !== "POST") throw new HttpError(405, "Method not allowed");
++    endSession(res);
++    res.status(200).json({ ok: true });
++    return;
++  }
++
++  const db = await getDb();
++  if (action === "me" && req.method === "GET") return me(req, res, db);
++  if (action === "signup" && req.method === "POST") return signup(req, res, db);
++  if (action === "login" && req.method === "POST") return login(req, res, db);
++  throw new HttpError(404, "Unknown action.");
++});
+diff --git a/api/emergency.js b/api/emergency.js
+new file mode 100644
+index 0000000..6dd9510
+--- /dev/null
++++ b/api/emergency.js
+@@ -0,0 +1,19 @@
++// Public, no-login lookup used when someone scans the QR:
++//   GET /api/emergency?token=<token>
++// Returns only what a first responder needs (no ids, no account details).
++import { getDb } from "./_lib/db.js";
++import { HttpError, route } from "./_lib/http.js";
++import { serializePublicMember } from "./_lib/members.js";
++
++const TOKEN_RE = /^[a-z0-9]{16,64}$/i;
++
++export default route(["GET"], async (req, res) => {
++  const token = String(req.query?.token || "");
++  if (!TOKEN_RE.test(token)) throw new HttpError(404, "Emergency ID not found.");
++
++  const db = await getDb();
++  const doc = await db.collection("members").findOne({ token });
++  if (!doc) throw new HttpError(404, "Emergency ID not found.");
++
++  res.status(200).json({ member: serializePublicMember(doc) });
++});
+diff --git a/api/members.js b/api/members.js
+new file mode 100644
+index 0000000..3d41d8e
+--- /dev/null
++++ b/api/members.js
+@@ -0,0 +1,60 @@
++// Family profiles for the signed-in user.
++//   GET    /api/members           list
++//   POST   /api/members           create
++//   PUT    /api/members?id=<id>   update
++//   DELETE /api/members?id=<id>   remove
++import { ObjectId } from "mongodb";
++import { getDb } from "./_lib/db.js";
++import { HttpError, body, route } from "./_lib/http.js";
++import { requireUserId } from "./_lib/session.js";
++import {
++  MAX_MEMBERS_PER_USER, newEmergencyToken, sanitizeMember, serializeMember,
++} from "./_lib/members.js";
++
++function objectId(value, what) {
++  if (!ObjectId.isValid(value)) throw new HttpError(400, `Invalid ${what}.`);
++  return new ObjectId(value);
++}
++
++export default route(["GET", "POST", "PUT", "DELETE"], async (req, res) => {
++  const userId = objectId(requireUserId(req), "session");
++  const db = await getDb();
++  const members = db.collection("members");
++
++  if (req.method === "GET") {
++    const docs = await members.find({ userId }).sort({ createdAt: 1 }).toArray();
++    res.status(200).json({ members: docs.map(serializeMember) });
++    return;
++  }
++
++  if (req.method === "POST") {
++    if ((await members.countDocuments({ userId })) >= MAX_MEMBERS_PER_USER) {
++      throw new HttpError(400, `You can add up to ${MAX_MEMBERS_PER_USER} profiles.`);
++    }
++    const data = sanitizeMember(body(req));
++    const now = new Date();
++    const doc = { ...data, userId, token: newEmergencyToken(), createdAt: now, updatedAt: now };
++    const r = await members.insertOne(doc);
++    res.status(201).json({ member: serializeMember({ ...doc, _id: r.insertedId }) });
++    return;
++  }
++
++  const _id = objectId(req.query?.id, "profile id");
++
++  if (req.method === "PUT") {
++    const data = sanitizeMember(body(req), { partial: true });
++    const updated = await members.findOneAndUpdate(
++      { _id, userId },
++      { $set: { ...data, updatedAt: new Date() } },
++      { returnDocument: "after" }
++    );
++    if (!updated) throw new HttpError(404, "Profile not found.");
++    res.status(200).json({ member: serializeMember(updated) });
++    return;
++  }
++
++  // DELETE
++  const r = await members.deleteOne({ _id, userId });
++  if (!r.deletedCount) throw new HttpError(404, "Profile not found.");
++  res.status(200).json({ ok: true });
++});
+diff --git a/package-lock.json b/package-lock.json
+index 84c3ade..b65cdbc 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -8,7 +8,10 @@
+       "name": "medivault",
+       "version": "0.1.0",
+       "dependencies": {
++        "bcryptjs": "^3.0.3",
++        "jsonwebtoken": "^9.0.3",
+         "lucide-react": "^0.383.0",
++        "mongodb": "^7.10.0",
+         "qrcode": "^1.5.3",
+         "react": "^18.3.1",
+         "react-dom": "^18.3.1"
+@@ -741,6 +744,15 @@
+         "@jridgewell/sourcemap-codec": "^1.4.14"
+       }
+     },
++    "node_modules/@mongodb-js/saslprep": {
++      "version": "1.6.5",
++      "resolved": "https://registry.npmjs.org/@mongodb-js/saslprep/-/saslprep-1.6.5.tgz",
++      "integrity": "sha512-MTNAZgvIvwTvtlrO2kvvdbI2NsGwBsEvBgTOSu8QelLlqbILl5xu7HyketKDgbvfsKFVkCTbAbZrWZKEuJlJsw==",
++      "license": "MIT",
++      "dependencies": {
++        "sparse-bitfield": "^3.0.3"
++      }
++    },
+     "node_modules/@napi-rs/lzma-linux-x64-gnu": {
+       "version": "1.5.1",
+       "resolved": "https://registry.npmjs.org/@napi-rs/lzma-linux-x64-gnu/-/lzma-linux-x64-gnu-1.5.1.tgz",
+@@ -1167,6 +1179,21 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/@types/webidl-conversions": {
++      "version": "7.0.3",
++      "resolved": "https://registry.npmjs.org/@types/webidl-conversions/-/webidl-conversions-7.0.3.tgz",
++      "integrity": "sha512-CiJJvcRtIgzadHCYXw7dqEnMNRjhGZlYK05Mj9OyktqV8uVT8fD2BFOB7S1uwBE3Kj2Z+4UyPmFw/Ixgw/LAlA==",
++      "license": "MIT"
++    },
++    "node_modules/@types/whatwg-url": {
++      "version": "13.0.0",
++      "resolved": "https://registry.npmjs.org/@types/whatwg-url/-/whatwg-url-13.0.0.tgz",
++      "integrity": "sha512-N8WXpbE6Wgri7KUSvrmQcqrMllKZ9uxkYWMt+mCSGwNc0Hsw9VQTW7ApqI4XNrx6/SaM2QQJCzMPDEXE058s+Q==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/webidl-conversions": "*"
++      }
++    },
+     "node_modules/@vitejs/plugin-react": {
+       "version": "4.7.0",
+       "resolved": "https://registry.npmjs.org/@vitejs/plugin-react/-/plugin-react-4.7.0.tgz",
+@@ -1225,6 +1252,15 @@
+         "node": ">=6.0.0"
+       }
+     },
++    "node_modules/bcryptjs": {
++      "version": "3.0.3",
++      "resolved": "https://registry.npmjs.org/bcryptjs/-/bcryptjs-3.0.3.tgz",
++      "integrity": "sha512-GlF5wPWnSa/X5LKM1o0wz0suXIINz1iHRLvTS+sLyi7XPbe5ycmYI3DlZqVGZZtDgl4DmasFg7gOB3JYbphV5g==",
++      "license": "BSD-3-Clause",
++      "bin": {
++        "bcrypt": "bin/bcrypt"
++      }
++    },
+     "node_modules/browserslist": {
+       "version": "4.28.9",
+       "resolved": "https://registry.npmjs.org/browserslist/-/browserslist-4.28.9.tgz",
+@@ -1259,6 +1295,21 @@
+         "node": "^6 || ^7 || ^8 || ^9 || ^10 || ^11 || ^12 || >=13.7"
+       }
+     },
++    "node_modules/bson": {
++      "version": "7.3.4",
++      "resolved": "https://registry.npmjs.org/bson/-/bson-7.3.4.tgz",
++      "integrity": "sha512-eb33j2Ha6xgygjJ8bhI3sYaI9cLAbSaopZLRJQ5/rxk32XyBSoVVcbeHIzVGJx1SyQpyyoElkoEZgQrg+RVVoA==",
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">=20.19.0"
++      }
++    },
++    "node_modules/buffer-equal-constant-time": {
++      "version": "1.0.1",
++      "resolved": "https://registry.npmjs.org/buffer-equal-constant-time/-/buffer-equal-constant-time-1.0.1.tgz",
++      "integrity": "sha512-zRpUiDwd/xk6ADqPMATG8vc9VPrkck7T07OIx0gnjmJAnHnTVXNQG3vfvWNuiZIkwu9KrKdA1iJKfsfTVxE6NA==",
++      "license": "BSD-3-Clause"
++    },
+     "node_modules/camelcase": {
+       "version": "5.3.1",
+       "resolved": "https://registry.npmjs.org/camelcase/-/camelcase-5.3.1.tgz",
+@@ -1358,6 +1409,15 @@
+       "integrity": "sha512-qiSlmBq9+BCdCA/L46dw8Uy93mloxsPSbwnm5yrKn2vMPiy8KyAskTF6zuV/j5BMsmOGZDPs7KjU+mjb670kfA==",
+       "license": "MIT"
+     },
++    "node_modules/ecdsa-sig-formatter": {
++      "version": "1.0.11",
++      "resolved": "https://registry.npmjs.org/ecdsa-sig-formatter/-/ecdsa-sig-formatter-1.0.11.tgz",
++      "integrity": "sha512-nagl3RYrbNv6kQkeJIpt6NJZy8twLB/2vtz6yN9Z4vRKHN4/QZJIEbqohALSgwKdnksuY3k5Addp5lg8sVoVcQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "safe-buffer": "^5.0.1"
++      }
++    },
+     "node_modules/electron-to-chromium": {
+       "version": "1.5.427",
+       "resolved": "https://registry.npmjs.org/electron-to-chromium/-/electron-to-chromium-1.5.427.tgz",
+@@ -1508,6 +1568,61 @@
+         "node": ">=6"
+       }
+     },
++    "node_modules/jsonwebtoken": {
++      "version": "9.0.3",
++      "resolved": "https://registry.npmjs.org/jsonwebtoken/-/jsonwebtoken-9.0.3.tgz",
++      "integrity": "sha512-MT/xP0CrubFRNLNKvxJ2BYfy53Zkm++5bX9dtuPbqAeQpTVe0MQTFhao8+Cp//EmJp244xt6Drw/GVEGCUj40g==",
++      "license": "MIT",
++      "dependencies": {
++        "jws": "^4.0.1",
++        "lodash.includes": "^4.3.0",
++        "lodash.isboolean": "^3.0.3",
++        "lodash.isinteger": "^4.0.4",
++        "lodash.isnumber": "^3.0.3",
++        "lodash.isplainobject": "^4.0.6",
++        "lodash.isstring": "^4.0.1",
++        "lodash.once": "^4.0.0",
++        "ms": "^2.1.1",
++        "semver": "^7.5.4"
++      },
++      "engines": {
++        "node": ">=12",
++        "npm": ">=6"
++      }
++    },
++    "node_modules/jsonwebtoken/node_modules/semver": {
++      "version": "7.8.6",
++      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz",
++      "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
++      "license": "ISC",
++      "bin": {
++        "semver": "bin/semver.js"
++      },
++      "engines": {
++        "node": ">=10"
++      }
++    },
++    "node_modules/jwa": {
++      "version": "2.0.1",
++      "resolved": "https://registry.npmjs.org/jwa/-/jwa-2.0.1.tgz",
++      "integrity": "sha512-hRF04fqJIP8Abbkq5NKGN0Bbr3JxlQ+qhZufXVr0DvujKy93ZCbXZMHDL4EOtodSbCWxOqR8MS1tXA5hwqCXDg==",
++      "license": "MIT",
++      "dependencies": {
++        "buffer-equal-constant-time": "^1.0.1",
++        "ecdsa-sig-formatter": "1.0.11",
++        "safe-buffer": "^5.0.1"
++      }
++    },
++    "node_modules/jws": {
++      "version": "4.0.1",
++      "resolved": "https://registry.npmjs.org/jws/-/jws-4.0.1.tgz",
++      "integrity": "sha512-EKI/M/yqPncGUUh44xz0PxSidXFr/+r0pA70+gIYhjv+et7yxM+s29Y+VGDkovRofQem0fs7Uvf4+YmAdyRduA==",
++      "license": "MIT",
++      "dependencies": {
++        "jwa": "^2.0.1",
++        "safe-buffer": "^5.0.1"
++      }
++    },
+     "node_modules/locate-path": {
+       "version": "5.0.0",
+       "resolved": "https://registry.npmjs.org/locate-path/-/locate-path-5.0.0.tgz",
+@@ -1520,6 +1635,48 @@
+         "node": ">=8"
+       }
+     },
++    "node_modules/lodash.includes": {
++      "version": "4.3.0",
++      "resolved": "https://registry.npmjs.org/lodash.includes/-/lodash.includes-4.3.0.tgz",
++      "integrity": "sha512-W3Bx6mdkRTGtlJISOvVD/lbqjTlPPUDTMnlXZFnVwi9NKJ6tiAk6LVdlhZMm17VZisqhKcgzpO5Wz91PCt5b0w==",
++      "license": "MIT"
++    },
++    "node_modules/lodash.isboolean": {
++      "version": "3.0.3",
++      "resolved": "https://registry.npmjs.org/lodash.isboolean/-/lodash.isboolean-3.0.3.tgz",
++      "integrity": "sha512-Bz5mupy2SVbPHURB98VAcw+aHh4vRV5IPNhILUCsOzRmsTmSQ17jIuqopAentWoehktxGd9e/hbIXq980/1QJg==",
++      "license": "MIT"
++    },
++    "node_modules/lodash.isinteger": {
++      "version": "4.0.4",
++      "resolved": "https://registry.npmjs.org/lodash.isinteger/-/lodash.isinteger-4.0.4.tgz",
++      "integrity": "sha512-DBwtEWN2caHQ9/imiNeEA5ys1JoRtRfY3d7V9wkqtbycnAmTvRRmbHKDV4a0EYc678/dia0jrte4tjYwVBaZUA==",
++      "license": "MIT"
++    },
++    "node_modules/lodash.isnumber": {
++      "version": "3.0.3",
++      "resolved": "https://registry.npmjs.org/lodash.isnumber/-/lodash.isnumber-3.0.3.tgz",
++      "integrity": "sha512-QYqzpfwO3/CWf3XP+Z+tkQsfaLL/EnUlXWVkIk5FUPc4sBdTehEqZONuyRt2P67PXAk+NXmTBcc97zw9t1FQrw==",
++      "license": "MIT"
++    },
++    "node_modules/lodash.isplainobject": {
++      "version": "4.0.6",
++      "resolved": "https://registry.npmjs.org/lodash.isplainobject/-/lodash.isplainobject-4.0.6.tgz",
++      "integrity": "sha512-oSXzaWypCMHkPC3NvBEaPHf0KsA5mvPrOPgQWDsbg8n7orZ290M0BmC/jgRZ4vcJ6DTAhjrsSYgdsW/F+MFOBA==",
++      "license": "MIT"
++    },
++    "node_modules/lodash.isstring": {
++      "version": "4.0.1",
++      "resolved": "https://registry.npmjs.org/lodash.isstring/-/lodash.isstring-4.0.1.tgz",
++      "integrity": "sha512-0wJxfxH1wgO3GrbuP+dTTk7op+6L41QCXbGINEmD+ny/G/eCqGzxyCsh7159S+mgDDcoarnBw6PC1PS5+wUGgw==",
++      "license": "MIT"
++    },
++    "node_modules/lodash.once": {
++      "version": "4.1.1",
++      "resolved": "https://registry.npmjs.org/lodash.once/-/lodash.once-4.1.1.tgz",
++      "integrity": "sha512-Sb487aTOCr9drQVL8pIxOzVhafOjZN9UU54hiN8PU3uAiSV7lx1yYNpbNmex2PK6dSJoNTSJUUswT651yww3Mg==",
++      "license": "MIT"
++    },
+     "node_modules/loose-envify": {
+       "version": "1.4.0",
+       "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+@@ -1551,11 +1708,75 @@
+         "react": "^16.5.1 || ^17.0.0 || ^18.0.0"
+       }
+     },
++    "node_modules/memory-pager": {
++      "version": "1.5.0",
++      "resolved": "https://registry.npmjs.org/memory-pager/-/memory-pager-1.5.0.tgz",
++      "integrity": "sha512-ZS4Bp4r/Zoeq6+NLJpP+0Zzm0pR8whtGPf1XExKLJBAczGMnSi3It14OiNCStjQjM6NU1okjQGSxgEZN8eBYKg==",
++      "license": "MIT"
++    },
++    "node_modules/mongodb": {
++      "version": "7.10.0",
++      "resolved": "https://registry.npmjs.org/mongodb/-/mongodb-7.10.0.tgz",
++      "integrity": "sha512-BQuCo2KC+3iqWKYDJNMX3m/v5brHryW8HFzNLhZ0JVhfAxmAYd9n7bnFrbUj01vhQB6jc3EibillgxioT9ruxw==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@mongodb-js/saslprep": "^1.5.0",
++        "bson": "^7.3.4",
++        "mongodb-connection-string-url": "^7.0.2"
++      },
++      "engines": {
++        "node": ">=20.19.0"
++      },
++      "peerDependencies": {
++        "@aws-sdk/credential-providers": "^3.806.0",
++        "@mongodb-js/zstd": "^7.0.0",
++        "gcp-metadata": "^7.0.1",
++        "kerberos": "^7.0.0",
++        "mongodb-client-encryption": "^7.2.0",
++        "snappy": "^7.3.2",
++        "socks": "^2.8.6"
++      },
++      "peerDependenciesMeta": {
++        "@aws-sdk/credential-providers": {
++          "optional": true
++        },
++        "@mongodb-js/zstd": {
++          "optional": true
++        },
++        "gcp-metadata": {
++          "optional": true
++        },
++        "kerberos": {
++          "optional": true
++        },
++        "mongodb-client-encryption": {
++          "optional": true
++        },
++        "snappy": {
++          "optional": true
++        },
++        "socks": {
++          "optional": true
++        }
++      }
++    },
++    "node_modules/mongodb-connection-string-url": {
++      "version": "7.0.3",
++      "resolved": "https://registry.npmjs.org/mongodb-connection-string-url/-/mongodb-connection-string-url-7.0.3.tgz",
++      "integrity": "sha512-5I/pX3C2gPEz1EDdYMdZwBx1b/jE/f+J+KItSUJ02uQZ66bbe7kHKjv2uqCHJWaMCagem3dyfWqoAcv+XYZ6aw==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@types/whatwg-url": "^13.0.0",
++        "whatwg-url": "^15.0.1"
++      },
++      "engines": {
++        "node": ">=20.19.0"
++      }
++    },
+     "node_modules/ms": {
+       "version": "2.1.3",
+       "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+       "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+-      "dev": true,
+       "license": "MIT"
+     },
+     "node_modules/nanoid": {
+@@ -1677,6 +1898,15 @@
+         "node": "^10 || ^12 || >=14"
+       }
+     },
++    "node_modules/punycode": {
++      "version": "2.3.1",
++      "resolved": "https://registry.npmjs.org/punycode/-/punycode-2.3.1.tgz",
++      "integrity": "sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=6"
++      }
++    },
+     "node_modules/qrcode": {
+       "version": "1.5.4",
+       "resolved": "https://registry.npmjs.org/qrcode/-/qrcode-1.5.4.tgz",
+@@ -1790,6 +2020,26 @@
+         "fsevents": "~2.3.2"
+       }
+     },
++    "node_modules/safe-buffer": {
++      "version": "5.2.1",
++      "resolved": "https://registry.npmjs.org/safe-buffer/-/safe-buffer-5.2.1.tgz",
++      "integrity": "sha512-rp3So07KcdmmKbGvgaNxQSJr7bGVSVk5S9Eq1F+ppbRo70+YeaDxkw5Dd8NPN+GD6bjnYm2VuPuCXmpuYvmCXQ==",
++      "funding": [
++        {
++          "type": "github",
++          "url": "https://github.com/sponsors/feross"
++        },
++        {
++          "type": "patreon",
++          "url": "https://www.patreon.com/feross"
++        },
++        {
++          "type": "consulting",
++          "url": "https://feross.org/support"
++        }
++      ],
++      "license": "MIT"
++    },
+     "node_modules/scheduler": {
+       "version": "0.23.2",
+       "resolved": "https://registry.npmjs.org/scheduler/-/scheduler-0.23.2.tgz",
+@@ -1825,6 +2075,15 @@
+         "node": ">=0.10.0"
+       }
+     },
++    "node_modules/sparse-bitfield": {
++      "version": "3.0.3",
++      "resolved": "https://registry.npmjs.org/sparse-bitfield/-/sparse-bitfield-3.0.3.tgz",
++      "integrity": "sha512-kvzhi7vqKTfkh0PZU+2D2PIllw2ymqJKujUcyPMd9Y75Nv4nPbGJZXNhxsgdQab2BmlDct1YnfQCguEvHr7VsQ==",
++      "license": "MIT",
++      "dependencies": {
++        "memory-pager": "^1.0.2"
++      }
++    },
+     "node_modules/string-width": {
+       "version": "4.2.3",
+       "resolved": "https://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz",
+@@ -1851,6 +2110,18 @@
+         "node": ">=8"
+       }
+     },
++    "node_modules/tr46": {
++      "version": "6.0.0",
++      "resolved": "https://registry.npmjs.org/tr46/-/tr46-6.0.0.tgz",
++      "integrity": "sha512-bLVMLPtstlZ4iMQHpFHTR7GAGj2jxi8Dg0s2h2MafAE4uSWF98FC/3MomU51iQAMf8/qDUbKWf5GxuvvVcXEhw==",
++      "license": "MIT",
++      "dependencies": {
++        "punycode": "^2.3.1"
++      },
++      "engines": {
++        "node": ">=20"
++      }
++    },
+     "node_modules/update-browserslist-db": {
+       "version": "1.3.3",
+       "resolved": "https://registry.npmjs.org/update-browserslist-db/-/update-browserslist-db-1.3.3.tgz",
+@@ -1942,6 +2213,28 @@
+         }
+       }
+     },
++    "node_modules/webidl-conversions": {
++      "version": "8.0.1",
++      "resolved": "https://registry.npmjs.org/webidl-conversions/-/webidl-conversions-8.0.1.tgz",
++      "integrity": "sha512-BMhLD/Sw+GbJC21C/UgyaZX41nPt8bUTg+jWyDeg7e7YN4xOM05YPSIXceACnXVtqyEw/LMClUQMtMZ+PGGpqQ==",
++      "license": "BSD-2-Clause",
++      "engines": {
++        "node": ">=20"
++      }
++    },
++    "node_modules/whatwg-url": {
++      "version": "15.1.0",
++      "resolved": "https://registry.npmjs.org/whatwg-url/-/whatwg-url-15.1.0.tgz",
++      "integrity": "sha512-2ytDk0kiEj/yu90JOAp44PVPUkO9+jVhyf+SybKlRHSDlvOOZhdPIrr7xTH64l4WixO2cP+wQIcgujkGBPPz6g==",
++      "license": "MIT",
++      "dependencies": {
++        "tr46": "^6.0.0",
++        "webidl-conversions": "^8.0.0"
++      },
++      "engines": {
++        "node": ">=20"
++      }
++    },
+     "node_modules/which-module": {
+       "version": "2.0.1",
+       "resolved": "https://registry.npmjs.org/which-module/-/which-module-2.0.1.tgz",
+diff --git a/package.json b/package.json
+index eec199b..3330c41 100644
+--- a/package.json
++++ b/package.json
+@@ -9,10 +9,13 @@
+     "preview": "vite preview"
+   },
+   "dependencies": {
+-    "react": "^18.3.1",
+-    "react-dom": "^18.3.1",
++    "bcryptjs": "^3.0.3",
++    "jsonwebtoken": "^9.0.3",
++    "lucide-react": "^0.383.0",
++    "mongodb": "^7.10.0",
+     "qrcode": "^1.5.3",
+-    "lucide-react": "^0.383.0"
++    "react": "^18.3.1",
++    "react-dom": "^18.3.1"
+   },
+   "devDependencies": {
+     "@vitejs/plugin-react": "^4.3.1",
+diff --git a/public/sw.js b/public/sw.js
+index 685e2c4..c4daa91 100644
+--- a/public/sw.js
++++ b/public/sw.js
+@@ -1,4 +1,4 @@
+-const CACHE = "medivault-shell-v1";
++const CACHE = "medivault-shell-v2";
+ const SHELL = ["/", "/manifest.json", "/icon-192.png", "/icon-512.png"];
+ 
+ self.addEventListener("install", (event) => {
+@@ -15,11 +15,14 @@ self.addEventListener("activate", (event) => {
+   self.clients.claim();
+ });
+ 
+-// Network-first for navigation & API, falling back to the cached shell so
+-// the app still opens (to the last-seen screen) with a weak/no connection.
+-// Emergency data itself lives in the QR code, not behind this fetch.
++// Network-first for the app shell, falling back to the cached shell so the
++// app still opens with a weak/no connection. Emergency data itself lives in
++// the QR code, not behind this fetch.
++// /api/* is never touched here: those responses hold private medical data and
++// session state, so they must not be written to (or served from) the cache.
+ self.addEventListener("fetch", (event) => {
+   if (event.request.method !== "GET") return;
++  if (new URL(event.request.url).pathname.startsWith("/api/")) return;
+   event.respondWith(
+     fetch(event.request)
+       .then((res) => {
+diff --git a/src/App.jsx b/src/App.jsx
+index bc27d88..0536f19 100644
+--- a/src/App.jsx
++++ b/src/App.jsx
+@@ -25,44 +25,47 @@ const TOKENS = {
+ const serif = `'Iowan Old Style', 'Palatino Linotype', Georgia, 'Times New Roman', serif`;
+ const sans = `-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif`;
+ 
+-const ACCOUNT_KEY = "medivault_account_v2";
+-const SESSION_KEY = "medivault_session_v2";
+-
+ const HOSPITALS = [
+   { name: "Yashoda Super Speciality Hospital", distance: "1.8 km" },
+   { name: "Santosh Medical College & Hospital", distance: "3.2 km" },
+   { name: "Max Hospital, Vaishali", distance: "4.6 km" },
+ ];
+ 
+-/* ---------------------------- storage + auth helpers ---------------------------- */
+-
+-function randomToken() {
+-  return Array.from({ length: 12 }, () =>
+-    "abcdefghijklmnopqrstuvwxyz0123456789"[Math.floor(Math.random() * 36)]
+-  ).join("");
+-}
++/* ---------------------------- API + validation helpers ---------------------------- */
+ 
+-async function hashPassword(password) {
+-  const bytes = new TextEncoder().encode(password);
+-  const digest = await crypto.subtle.digest("SHA-256", bytes);
+-  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+-}
++const MIN_PASSWORD = 8;
+ 
+-function loadAccount() {
++// Thin fetch wrapper for the serverless API. The session lives in an HttpOnly
++// cookie set by the server, so there is no token handling here.
++async function api(path, { method = "GET", body } = {}) {
++  let res;
+   try {
+-    const raw = localStorage.getItem(ACCOUNT_KEY);
+-    return raw ? JSON.parse(raw) : null;
++    res = await fetch(path, {
++      method,
++      headers: body ? { "Content-Type": "application/json" } : undefined,
++      body: body ? JSON.stringify(body) : undefined,
++      credentials: "same-origin",
++    });
+   } catch (e) {
+-    return null;
++    throw new Error("Can't reach the server. Check your internet connection.");
+   }
+-}
+-function saveAccount(account) {
++  let json;
+   try {
+-    localStorage.setItem(ACCOUNT_KEY, JSON.stringify(account));
++    json = await res.json();
+   } catch (e) {
+-    // Storage full or unavailable — account stays in memory for this session only.
++    throw new Error(
++      "The server API isn't available here. Use the deployed site, or run `vercel dev` " +
++      "(not `npm run dev`) locally. See README."
++    );
++  }
++  if (!res.ok) {
++    const err = new Error(json?.error || "Request failed");
++    err.status = res.status;
++    throw err;
+   }
++  return json;
+ }
++
+ function isValidEmail(email) {
+   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+ }
+@@ -258,18 +261,19 @@ function memberToForm(member) {
+     contactName: member.contacts[0]?.name || "", contactPhone: member.contacts[0]?.phone || "",
+   };
+ }
+-function formToMember(form, existing) {
++// Builds the payload sent to the server. The server assigns the id and the
++// emergency token, and fills in "None reported" placeholders for empty lists.
++const splitList = (s) => (s ? s.split(",").map((x) => x.trim()).filter(Boolean) : []);
++function formToMember(form) {
+   return {
+-    ...(existing || {}),
+-    id: existing?.id || "m" + Date.now(),
+-    name: form.name.trim(), relation: form.relation.trim(), age: form.age || "—",
++    name: form.name.trim(), relation: form.relation.trim(), age: form.age.trim(),
+     gender: form.gender, bloodGroup: form.bloodGroup,
+-    allergies: form.allergies ? form.allergies.split(",").map((s) => s.trim()).filter(Boolean) : ["None reported"],
+-    conditions: form.conditions ? form.conditions.split(",").map((s) => s.trim()).filter(Boolean) : ["None reported"],
+-    medications: form.medications ? form.medications.split(",").map((s) => s.trim()).filter(Boolean) : ["None"],
+-    contacts: form.contactName ? [{ name: form.contactName.trim(), phone: form.contactPhone.trim() }] : [],
+-    token: existing?.token || randomToken(),
+-    aiSummary: existing?.aiSummary ?? null,
++    allergies: splitList(form.allergies),
++    conditions: splitList(form.conditions),
++    medications: splitList(form.medications),
++    contacts: form.contactName.trim()
++      ? [{ name: form.contactName.trim(), phone: form.contactPhone.trim() }]
++      : [],
+   };
+ }
+ 
+@@ -307,7 +311,20 @@ function MemberFieldsForm({ form, setForm, showRelation = true }) {
+ 
+ function MemberFormModal({ title, initial, onClose, onSave }) {
+   const [form, setForm] = useState(initial ? memberToForm(initial) : emptyMemberForm());
+-  const canSave = form.name.trim() && form.relation.trim();
++  const [saving, setSaving] = useState(false);
++  const [error, setError] = useState("");
++  const canSave = form.name.trim() && form.relation.trim() && !saving;
++
++  // onSave may be async; the modal stays open and shows the error if it fails.
++  const handleSave = async () => {
++    setSaving(true); setError("");
++    try {
++      await onSave(formToMember(form));
++    } catch (e) {
++      setError(e.message);
++      setSaving(false);
++    }
++  };
+   return (
+     <div style={{ position: "fixed", inset: 0, background: "rgba(15,42,46,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, padding: 16 }}>
+       <div style={{ background: TOKENS.panel, borderRadius: 18, width: "100%", maxWidth: 460, maxHeight: "88vh", overflowY: "auto", padding: 26 }}>
+@@ -316,8 +333,9 @@ function MemberFormModal({ title, initial, onClose, onSave }) {
+           <button onClick={onClose} aria-label="Close" style={{ background: "none", border: "none", cursor: "pointer", color: TOKENS.muted, padding: 4 }}><X size={20} /></button>
+         </div>
+         <MemberFieldsForm form={form} setForm={setForm} />
+-        <Button full icon={Check} disabled={!canSave} style={{ marginTop: 4 }} onClick={() => onSave(formToMember(form, initial))}>
+-          Save profile
++        {error && <div style={{ background: TOKENS.coralSoft, color: TOKENS.coral, borderRadius: 10, padding: 12, fontSize: 12.5, marginBottom: 12, lineHeight: 1.5 }} role="alert">{error}</div>}
++        <Button full icon={saving ? Loader2 : Check} disabled={!canSave} style={{ marginTop: 4 }} onClick={handleSave}>
++          {saving ? "Saving…" : "Save profile"}
+         </Button>
+       </div>
+     </div>
+@@ -356,7 +374,7 @@ async function callSummarizeApi(base64, mediaType) {
+   } catch (e) {
+     throw new Error(
+       "AI summary isn't available here yet. This feature only runs after deploying to Vercel " +
+-      "(with ANTHROPIC_API_KEY set) — or locally via `vercel dev` instead of `npm run dev`. See README."
++      "(with GEMINI_API_KEY set) — or locally via `vercel dev` instead of `npm run dev`. See README."
+     );
+   }
+   if (!res.ok) throw new Error(json.error || "Summarization failed");
+@@ -375,7 +393,7 @@ function DocumentsPanel({ onSummaryReady }) {
+       const base64 = await fileToBase64(file);
+       setStatus("summarizing");
+       const summary = await callSummarizeApi(base64, file.type || "application/octet-stream");
+-      onSummaryReady(summary);
++      await onSummaryReady(summary); // saves to the server; throws if that fails
+       setStatus("done");
+     } catch (e) {
+       setError(e.message);
+@@ -435,6 +453,17 @@ function DocumentsPanel({ onSummaryReady }) {
+ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
+   const [editing, setEditing] = useState(false);
+   const [confirmRemove, setConfirmRemove] = useState(false);
++  const [removing, setRemoving] = useState(false);
++  const [removeError, setRemoveError] = useState("");
++  const handleRemove = async () => {
++    setRemoving(true); setRemoveError("");
++    try {
++      await onRemove(member.id);
++    } catch (e) {
++      setRemoveError(e.message);
++      setRemoving(false);
++    }
++  };
+   const publicUrl = `${window.location.origin}/emergency/${member.token}`;
+   const qrPayload = buildOfflineQrPayload(member, publicUrl);
+ 
+@@ -471,7 +500,7 @@ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
+         </div>
+       </div>
+ 
+-      <DocumentsPanel onSummaryReady={(summary) => onUpdate({ ...member, aiSummary: summary })} />
++      <DocumentsPanel onSummaryReady={(summary) => onUpdate(member.id, { aiSummary: summary })} />
+ 
+       {member.aiSummary && (
+         <div style={{ background: TOKENS.tealSoft, borderRadius: 12, padding: 16, marginTop: 12 }}>
+@@ -490,9 +519,10 @@ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
+         ) : (
+           <div style={{ background: TOKENS.coralSoft, borderRadius: 10, padding: 14 }}>
+             <div style={{ fontSize: 13, color: TOKENS.ink, marginBottom: 10 }}>Remove {member.name}&rsquo;s profile? This can&rsquo;t be undone.</div>
++            {removeError && <div style={{ fontSize: 12.5, color: TOKENS.coral, marginBottom: 10 }} role="alert">{removeError}</div>}
+             <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
+-              <Button variant="ghost" onClick={() => setConfirmRemove(false)}>Cancel</Button>
+-              <Button variant="danger" icon={Trash2} onClick={() => onRemove(member.id)}>Yes, remove</Button>
++              <Button variant="ghost" disabled={removing} onClick={() => setConfirmRemove(false)}>Cancel</Button>
++              <Button variant="danger" icon={removing ? Loader2 : Trash2} disabled={removing} onClick={handleRemove}>{removing ? "Removing…" : "Yes, remove"}</Button>
+             </div>
+           </div>
+         )}
+@@ -501,7 +531,7 @@ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
+       {editing && (
+         <MemberFormModal
+           title="Edit profile" initial={member} onClose={() => setEditing(false)}
+-          onSave={(updated) => { onUpdate(updated); setEditing(false); }}
++          onSave={async (payload) => { await onUpdate(member.id, payload); setEditing(false); }}
+         />
+       )}
+     </div>
+@@ -598,22 +628,52 @@ function EmergencyView({ member }) {
+   );
+ }
+ 
+-function EmergencyNotFound() {
++function EmergencyMessage({ title, children, loading }) {
+   return (
+     <div style={{ minHeight: "100%", background: TOKENS.paper, fontFamily: sans, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
+       <div style={{ maxWidth: 420, textAlign: "center" }}>
+-        <ShieldCheck size={30} color={TOKENS.muted} style={{ marginBottom: 12 }} />
+-        <div style={{ fontFamily: serif, fontSize: 21, color: TOKENS.ink, marginBottom: 8 }}>Emergency ID not found on this device</div>
+-        <p style={{ fontSize: 13.5, color: TOKENS.muted, lineHeight: 1.6 }}>
+-          This profile lives in the browser that created it. Scanning from the same phone/browser
+-          it was made on will work. Making this resolve from any device needs a shared backend +
+-          database — the next build phase.
+-        </p>
++        {loading
++          ? <Loader2 size={30} color={TOKENS.muted} style={{ marginBottom: 12 }} className="mv-spin" />
++          : <ShieldCheck size={30} color={TOKENS.muted} style={{ marginBottom: 12 }} />}
++        <div style={{ fontFamily: serif, fontSize: 21, color: TOKENS.ink, marginBottom: 8 }}>{title}</div>
++        {children && <p style={{ fontSize: 13.5, color: TOKENS.muted, lineHeight: 1.6 }}>{children}</p>}
+       </div>
+     </div>
+   );
+ }
+ 
++// Public page opened from the QR link. Loads the profile from the server, so it
++// works from any phone — no login, and only the responder-safe fields come back.
++function EmergencyRoute({ token }) {
++  const [state, setState] = useState({ status: "loading", member: null });
++
++  useEffect(() => {
++    let cancelled = false;
++    api(`/api/emergency?token=${encodeURIComponent(token)}`)
++      .then(({ member }) => !cancelled && setState({ status: "ready", member }))
++      .catch((e) => !cancelled && setState({ status: e.status === 404 ? "notfound" : "error", member: null }));
++    return () => { cancelled = true; };
++  }, [token]);
++
++  if (state.status === "loading") return <EmergencyMessage title="Loading Emergency ID…" loading />;
++  if (state.status === "notfound") {
++    return (
++      <EmergencyMessage title="Emergency ID not found">
++        This link doesn&rsquo;t match any MediVault profile. It may have been removed by its owner.
++      </EmergencyMessage>
++    );
++  }
++  if (state.status === "error") {
++    return (
++      <EmergencyMessage title="Couldn't load this Emergency ID">
++        Check your internet connection and try again. If you scanned a MediVault QR code, the
++        critical details are also written as plain text inside the code itself.
++      </EmergencyMessage>
++    );
++  }
++  return <EmergencyView member={state.member} />;
++}
++
+ function ActionTile({ icon: Icon, label, sub, urgent }) {
+   return (
+     <div style={{ background: urgent ? TOKENS.coral : TOKENS.panel, color: urgent ? "#fff" : TOKENS.ink, border: `1px solid ${urgent ? TOKENS.coral : TOKENS.line}`, borderRadius: 12, padding: "14px 14px", cursor: "pointer", height: "100%", boxSizing: "border-box" }}>
+@@ -655,7 +715,7 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
+     if (!account.fullName.trim()) errs.fullName = "Enter your full name";
+     if (!isValidEmail(account.email)) errs.email = "Enter a valid email address";
+     if (!account.phone.trim() || account.phone.trim().length < 7) errs.phone = "Enter a valid phone number";
+-    if (account.password.length < 6) errs.password = "At least 6 characters";
++    if (account.password.length < MIN_PASSWORD) errs.password = `At least ${MIN_PASSWORD} characters`;
+     if (account.confirm !== account.password) errs.confirm = "Passwords don't match";
+     setAccountErrors(errs);
+     return Object.keys(errs).length === 0;
+@@ -686,18 +746,19 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
+   const finish = async () => {
+     setSubmitting(true); setSubmitError("");
+     try {
+-      const passwordHash = await hashPassword(account.password);
+-      const selfMember = formToMember({ ...memberForm, name: account.fullName, relation: "Self" }, null);
++      const selfMember = formToMember({ ...memberForm, name: account.fullName, relation: "Self" });
+       selfMember.aiSummary = pendingSummary;
+-      const newAccount = {
+-        fullName: account.fullName.trim(), email: account.email.trim().toLowerCase(),
+-        phone: account.phone.trim(), passwordHash, members: [selfMember],
+-      };
+-      saveAccount(newAccount);
+-      localStorage.setItem(SESSION_KEY, "1");
++      const newAccount = await api("/api/auth?action=signup", {
++        method: "POST",
++        body: {
++          fullName: account.fullName.trim(), email: account.email.trim(),
++          phone: account.phone.trim(), password: account.password, member: selfMember,
++        },
++      });
+       onComplete(newAccount);
+     } catch (e) {
+-      setSubmitError("Couldn't create your account on this device. Try again.");
++      setSubmitError(e.message || "Couldn't create your account. Try again.");
++      if (e.status === 409) setStep(0); // email already registered — back to the account step
+     } finally {
+       setSubmitting(false);
+     }
+@@ -790,7 +851,7 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
+               <LabeledInput label="Full name" placeholder="Enter your full name" autoComplete="name" value={account.fullName} onChange={setAccField("fullName")} error={accountErrors.fullName} />
+               <LabeledInput label="Email address" type="email" placeholder="you@example.com" autoComplete="email" value={account.email} onChange={setAccField("email")} error={accountErrors.email} />
+               <LabeledInput label="Phone number" type="tel" placeholder="+91 XXXXX XXXXX" autoComplete="tel" value={account.phone} onChange={setAccField("phone")} error={accountErrors.phone} />
+-              <PasswordInput label="Create password" placeholder="At least 6 characters" value={account.password} onChange={setAccField("password")} error={accountErrors.password} />
++              <PasswordInput label="Create password" placeholder={`At least ${MIN_PASSWORD} characters`} value={account.password} onChange={setAccField("password")} error={accountErrors.password} />
+               <PasswordInput label="Confirm password" placeholder="Enter your password again" value={account.confirm} onChange={setAccField("confirm")} error={accountErrors.confirm} />
+             </>
+           )}
+@@ -798,7 +859,7 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
+           {step === 1 && (
+             <>
+               <p className="mv-auth-helper">
+-                These details form your Emergency ID. Enter accurate information and only include details you are comfortable storing in this browser.
++                These details form your Emergency ID. Enter accurate information and only include details you are comfortable saving to your account.
+               </p>
+               <MemberFieldsForm form={memberForm} setForm={setMemberForm} showRelation={false} />
+             </>
+@@ -856,7 +917,7 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
+         </div>
+         <div className="mv-auth-privacy">
+           <ShieldCheck size={14} />
+-          <span>Account and profiles are currently stored in this browser only.</span>
++          <span>Your account is saved online so your Emergency ID works on any device. Passwords are stored hashed.</span>
+         </div>
+       </section>
+     </div>
+@@ -873,18 +934,16 @@ function LoginScreen({ onLoggedIn, onSwitchToSignup }) {
+ 
+   const handleSubmit = async () => {
+     setError("");
+-    const account = loadAccount();
+-    if (!account) { setError("No MediVault ID found on this device yet — create one below."); return; }
+     if (!isValidEmail(email)) { setError("Enter a valid email address"); return; }
++    if (!password) { setError("Enter your password"); return; }
+     setSubmitting(true);
+     try {
+-      const hash = await hashPassword(password);
+-      if (email.trim().toLowerCase() !== account.email || hash !== account.passwordHash) {
+-        setError("Email or password doesn't match this device's MediVault ID.");
+-        return;
+-      }
+-      localStorage.setItem(SESSION_KEY, "1");
++      const account = await api("/api/auth?action=login", {
++        method: "POST", body: { email: email.trim(), password },
++      });
+       onLoggedIn(account);
++    } catch (e) {
++      setError(e.message);
+     } finally {
+       setSubmitting(false);
+     }
+@@ -935,47 +994,62 @@ export default function App() {
+     return m ? { name: "emergency", token: m[1] } : { name: "app" };
+   });
+ 
+-  const [account, setAccount] = useState(loadAccount);
+-  const [authScreen, setAuthScreen] = useState(() => (loadAccount() ? "login" : "signup"));
+-  const [loggedIn, setLoggedIn] = useState(() => Boolean(loadAccount()) && localStorage.getItem(SESSION_KEY) === "1");
++  // account === null means signed out. `booting` is true until the first
++  // session check finishes, so a signed-in user doesn't see a login flash.
++  const [account, setAccount] = useState(null);
++  const [booting, setBooting] = useState(route.name !== "emergency");
++  const [authScreen, setAuthScreen] = useState("signup");
+   const [screen, setScreen] = useState("dashboard");
+   const [activeId, setActiveId] = useState(null);
+   const [showAdd, setShowAdd] = useState(false);
+ 
++  const loggedIn = Boolean(account);
+   const members = account?.members || [];
+ 
+-  const persistAccount = useCallback((next) => {
+-    setAccount(next);
+-    saveAccount(next);
++  useEffect(() => {
++    if (route.name === "emergency") return;
++    let cancelled = false;
++    api("/api/auth?action=me")
++      .then(({ account: acc }) => {
++        if (cancelled) return;
++        if (acc) setAccount(acc);
++      })
++      .catch(() => {}) // offline / API unavailable: fall through to the sign-in screens
++      .finally(() => !cancelled && setBooting(false));
++    return () => { cancelled = true; };
++  }, [route.name]);
++
++  // Each of these talks to the server first and only then updates local state,
++  // so the screen never shows data that failed to save. Errors propagate to
++  // the caller (modal / panel), which displays them.
++  const updateMember = useCallback(async (id, patch) => {
++    const { member } = await api(`/api/members?id=${encodeURIComponent(id)}`, { method: "PUT", body: patch });
++    setAccount((a) => a && { ...a, members: a.members.map((m) => (m.id === id ? member : m)) });
+   }, []);
+ 
+-  const updateMember = useCallback((updated) => {
+-    if (!account) return;
+-    persistAccount({ ...account, members: account.members.map((m) => (m.id === updated.id ? updated : m)) });
+-  }, [account, persistAccount]);
+-
+-  const addMember = useCallback((newMember) => {
+-    if (!account) return;
+-    persistAccount({ ...account, members: [...account.members, newMember] });
+-  }, [account, persistAccount]);
++  const addMember = useCallback(async (payload) => {
++    const { member } = await api("/api/members", { method: "POST", body: payload });
++    setAccount((a) => a && { ...a, members: [...a.members, member] });
++  }, []);
+ 
+-  const removeMember = useCallback((id) => {
+-    if (!account) return;
+-    persistAccount({ ...account, members: account.members.filter((m) => m.id !== id) });
++  const removeMember = useCallback(async (id) => {
++    await api(`/api/members?id=${encodeURIComponent(id)}`, { method: "DELETE" });
++    setAccount((a) => a && { ...a, members: a.members.filter((m) => m.id !== id) });
+     setScreen("dashboard");
+-  }, [account, persistAccount]);
++  }, []);
+ 
+-  if (route.name === "emergency") {
+-    const acc = loadAccount();
+-    const member = acc?.members.find((m) => m.token === route.token);
+-    return member ? <EmergencyView member={member} /> : <EmergencyNotFound />;
+-  }
++  if (route.name === "emergency") return <EmergencyRoute token={route.token} />;
+ 
+   const activeMember = members.find((m) => m.id === activeId);
+ 
+-  const handleSignOut = () => {
+-    localStorage.removeItem(SESSION_KEY);
+-    setLoggedIn(false);
++  const handleSignOut = async () => {
++    try {
++      await api("/api/auth?action=logout", { method: "POST" });
++    } catch (e) {
++      // Even if the request failed, drop the local view; the cookie expires on its own.
++    }
++    setAccount(null);
++    setActiveId(null);
+     setAuthScreen("login");
+     setScreen("dashboard");
+   };
+@@ -997,16 +1071,22 @@ export default function App() {
+           )}
+         </header>
+ 
+-        {!loggedIn && authScreen === "signup" && (
++        {booting && (
++          <div style={{ display: "flex", justifyContent: "center", padding: 60 }}>
++            <Loader2 size={26} color={TOKENS.muted} className="mv-spin" aria-label="Loading" />
++          </div>
++        )}
++
++        {!booting && !loggedIn && authScreen === "signup" && (
+           <SignupWizard
+-            onComplete={(newAccount) => { setAccount(newAccount); setLoggedIn(true); setScreen("dashboard"); }}
++            onComplete={(newAccount) => { setAccount(newAccount); setScreen("dashboard"); }}
+             onSwitchToLogin={() => setAuthScreen("login")}
+           />
+         )}
+ 
+-        {!loggedIn && authScreen === "login" && (
++        {!booting && !loggedIn && authScreen === "login" && (
+           <LoginScreen
+-            onLoggedIn={(acc) => { setAccount(acc); setLoggedIn(true); setScreen("dashboard"); }}
++            onLoggedIn={(acc) => { setAccount(acc); setScreen("dashboard"); }}
+             onSwitchToSignup={() => setAuthScreen("signup")}
+           />
+         )}
+@@ -1047,7 +1127,7 @@ export default function App() {
+             title="Add family member"
+             initial={null}
+             onClose={() => setShowAdd(false)}
+-            onSave={(newMember) => { addMember(newMember); setShowAdd(false); }}
++            onSave={async (payload) => { await addMember(payload); setShowAdd(false); }}
+           />
+         )}
+       </div>
+diff --git a/src/styles.css b/src/styles.css
+index 3ca4c10..8b7c03d 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -1044,3 +1044,8 @@ body:has(.mv-login-heading) .mv-app-container > header > div:first-child > div:f
+     transition: none !important;
+   }
+ }
++
++/* Loading spinner (used by the public emergency page) */
++@keyframes mvSpin { to { transform: rotate(360deg); } }
++.mv-spin { animation: mvSpin 1s linear infinite; }
++@media (prefers-reduced-motion: reduce) { .mv-spin { animation: none; } }

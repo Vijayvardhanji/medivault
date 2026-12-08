@@ -1,4 +1,4 @@
-const CACHE = "medivault-shell-v1";
+const CACHE = "medivault-shell-v2";
 const SHELL = ["/", "/manifest.json", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -15,11 +15,14 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
-// Network-first for navigation & API, falling back to the cached shell so
-// the app still opens (to the last-seen screen) with a weak/no connection.
-// Emergency data itself lives in the QR code, not behind this fetch.
+// Network-first for the app shell, falling back to the cached shell so the
+// app still opens with a weak/no connection. Emergency data itself lives in
+// the QR code, not behind this fetch.
+// /api/* is never touched here: those responses hold private medical data and
+// session state, so they must not be written to (or served from) the cache.
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+  if (new URL(event.request.url).pathname.startsWith("/api/")) return;
   event.respondWith(
     fetch(event.request)
       .then((res) => {
