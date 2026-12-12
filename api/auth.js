@@ -5,6 +5,7 @@ import { getDb } from "./_lib/db.js";
 import { HttpError, body, route } from "./_lib/http.js";
 import { startSession, endSession, currentUserId } from "./_lib/session.js";
 import { newEmergencyToken, sanitizeMember, serializeMember } from "./_lib/members.js";
+import { checkEmailProof, sendVerificationCode, verifyCode } from "./_lib/emailverify.js";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_PASSWORD = 8;
@@ -41,6 +42,9 @@ async function signup(req, res, db) {
     throw new HttpError(400, `Password must be at least ${MIN_PASSWORD} characters.`);
   }
 
+  // The email must have been verified with a code first (see send-code / verify-code).
+  checkEmailProof(b.emailProof, email);
+
   const self = sanitizeMember({ ...b.member, name: fullName, relation: "Self" });
   const passwordHash = await bcrypt.hash(password, 10);
   const now = new Date();
@@ -49,6 +53,7 @@ async function signup(req, res, db) {
   try {
     const r = await db.collection("users").insertOne({
       fullName, email, phone, passwordHash,
+      emailVerified: true, emailVerifiedAt: now,
       failedLogins: 0, lockUntil: null, createdAt: now,
     });
     user = { _id: r.insertedId, fullName, email, phone };
@@ -124,6 +129,15 @@ export default route(["GET", "POST"], async (req, res) => {
 
   const db = await getDb();
   if (action === "me" && req.method === "GET") return me(req, res, db);
+  if (action === "send-code" && req.method === "POST") {
+    res.status(200).json(await sendVerificationCode(req, body(req).email));
+    return;
+  }
+  if (action === "verify-code" && req.method === "POST") {
+    const b = body(req);
+    res.status(200).json(await verifyCode(b.email, b.code));
+    return;
+  }
   if (action === "signup" && req.method === "POST") return signup(req, res, db);
   if (action === "login" && req.method === "POST") return login(req, res, db);
   throw new HttpError(404, "Unknown action.");

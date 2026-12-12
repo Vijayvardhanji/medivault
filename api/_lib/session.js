@@ -6,7 +6,7 @@ import { HttpError, parseCookies } from "./http.js";
 const COOKIE = "mv_session";
 const MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
-function secret() {
+export function secret() {
   const s = process.env.JWT_SECRET;
   if (!s || s.length < 32) {
     throw new HttpError(
