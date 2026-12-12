@@ -707,6 +707,16 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
   const [pendingSummary, setPendingSummary] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  // Email verification: `verify.open` shows the code screen; `emailProof` is the
+  // signed proof the server hands back once the code is correct.
+  const [verify, setVerify] = useState({ open: false, code: "", error: "", info: "", busy: false, cooldown: 0 });
+  const [emailProof, setEmailProof] = useState(null); // { token, email }
+
+  useEffect(() => {
+    if (verify.cooldown <= 0) return undefined;
+    const t = setTimeout(() => setVerify((v) => ({ ...v, cooldown: v.cooldown - 1 })), 1000);
+    return () => clearTimeout(t);
+  }, [verify.cooldown]);
 
   const setAccField = (k) => (e) => setAccount({ ...account, [k]: e.target.value });
 
@@ -721,9 +731,52 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
     return Object.keys(errs).length === 0;
   };
 
-  const handleNext = () => {
+  const sendCode = async (fromPanel = false) => {
+    const email = account.email.trim();
+    setVerify((v) => ({ ...v, busy: true, error: "" }));
+    try {
+      const r = await api("/api/auth?action=send-code", { method: "POST", body: { email } });
+      setVerify({
+        open: true, code: "", error: "", busy: false, cooldown: r.cooldownSeconds || 60,
+        info: `We sent a 6-digit code to ${email}. It can take a minute, so check your spam folder too.`,
+      });
+    } catch (e) {
+      if (fromPanel) {
+        setVerify((v) => ({ ...v, busy: false, error: e.message }));
+      } else {
+        setAccountErrors({ email: e.message }); // e.g. "account already exists", rate limit
+        setVerify((v) => ({ ...v, busy: false }));
+      }
+    }
+  };
+
+  const submitCode = async () => {
+    if (!/^\d{6}$/.test(verify.code)) {
+      setVerify((v) => ({ ...v, error: "Enter the 6-digit code" }));
+      return;
+    }
+    const email = account.email.trim();
+    setVerify((v) => ({ ...v, busy: true, error: "" }));
+    try {
+      const r = await api("/api/auth?action=verify-code", { method: "POST", body: { email, code: verify.code } });
+      setEmailProof({ token: r.proof, email: email.toLowerCase() });
+      setVerify({ open: false, code: "", error: "", info: "", busy: false, cooldown: 0 });
+      setStep(1);
+    } catch (e) {
+      setVerify((v) => ({ ...v, busy: false, error: e.message }));
+    }
+  };
+
+  const handleNext = async () => {
     if (step === 0) {
       if (!validateAccount()) return;
+      // Already verified this exact email (e.g. user went back and forward)? Skip the code.
+      if (emailProof && emailProof.email === account.email.trim().toLowerCase()) {
+        setStep(1);
+        return;
+      }
+      await sendCode(false);
+      return;
     }
     setStep((s) => Math.min(s + 1, 2));
   };
@@ -753,12 +806,17 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
         body: {
           fullName: account.fullName.trim(), email: account.email.trim(),
           phone: account.phone.trim(), password: account.password, member: selfMember,
+          emailProof: emailProof?.token,
         },
       });
       onComplete(newAccount);
     } catch (e) {
       setSubmitError(e.message || "Couldn't create your account. Try again.");
       if (e.status === 409) setStep(0); // email already registered — back to the account step
+      if (e.status === 400 && /verify your email/i.test(e.message || "")) {
+        setEmailProof(null); // proof expired — ask for a fresh code
+        setStep(0);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -828,11 +886,11 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
         <div className="mv-auth-heading">
           <div className="mv-auth-kicker">STEP {step + 1} OF 3</div>
           <h2>
-            {step === 0 ? "Create your account" : step === 1 ? "Your medical profile" : "Add your medical report"}
+            {step === 0 ? (verify.open ? "Verify your email" : "Create your account") : step === 1 ? "Your medical profile" : "Add your medical report"}
           </h2>
           <p>
             {step === 0
-              ? "Start building your personal health identity."
+              ? (verify.open ? "This keeps fake accounts out and makes sure the Emergency ID is really yours." : "Start building your personal health identity.")
               : step === 1
               ? "Add the details that matter in an emergency."
               : "Add a report now, or do this later."}
@@ -846,7 +904,21 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
         </div>
 
         <div className="mv-auth-form">
-          {step === 0 && (
+          {step === 0 && verify.open && (
+            <>
+              <p className="mv-auth-helper">{verify.info}</p>
+              <LabeledInput
+                label="Verification code" inputMode="numeric" autoComplete="one-time-code" maxLength={6}
+                placeholder="6-digit code" value={verify.code} error={verify.error}
+                onChange={(e) => setVerify((v) => ({ ...v, code: e.target.value.replace(/\D/g, "").slice(0, 6), error: "" }))}
+              />
+              <button type="button" className="mv-auth-skip" disabled={verify.busy || verify.cooldown > 0} onClick={() => sendCode(true)}>
+                {verify.cooldown > 0 ? `Resend code in ${verify.cooldown}s` : "Resend code"}
+              </button>
+            </>
+          )}
+
+          {step === 0 && !verify.open && (
             <>
               <LabeledInput label="Full name" placeholder="Enter your full name" autoComplete="name" value={account.fullName} onChange={setAccField("fullName")} error={accountErrors.fullName} />
               <LabeledInput label="Email address" type="email" placeholder="you@example.com" autoComplete="email" value={account.email} onChange={setAccField("email")} error={accountErrors.email} />
@@ -899,8 +971,17 @@ function SignupWizard({ onComplete, onSwitchToLogin }) {
           {submitError && <div className="mv-auth-error" role="alert">{submitError}</div>}
 
           <div className="mv-auth-actions">
-            {step > 0 && <Button variant="ghost" icon={ArrowLeft} onClick={() => setStep((s) => s - 1)}>Back</Button>}
-            {step < 2 && <Button full icon={ArrowRight} onClick={handleNext}>Continue</Button>}
+            {(step > 0 || verify.open) && (
+              <Button variant="ghost" icon={ArrowLeft}
+                onClick={() => (verify.open ? setVerify((v) => ({ ...v, open: false, code: "", error: "" })) : setStep((s) => s - 1))}>
+                Back
+              </Button>
+            )}
+            {step < 2 && (
+              <Button full icon={verify.busy ? Loader2 : ArrowRight} disabled={verify.busy} onClick={verify.open ? submitCode : handleNext}>
+                {verify.open ? "Verify email" : verify.busy ? "Sending code…" : "Continue"}
+              </Button>
+            )}
             {step === 2 && <Button full icon={submitting ? Loader2 : Check} disabled={submitting} onClick={finish}>{submitting ? "Creating your ID…" : "Create my MediVault ID"}</Button>}
           </div>
 
