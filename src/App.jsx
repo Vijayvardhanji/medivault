@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import QRCode from "qrcode";
+import { cardPreviewUrl, downloadCardPng, downloadCardPdf } from "./idcard.js";
 import {
   ShieldCheck, Phone, MapPin, Bell, Building2, Droplet, Pill,
   AlertTriangle, X, Plus, ArrowLeft, ArrowRight, LogOut, UploadCloud,
   FileText, Sparkles, ExternalLink, Loader2, CheckCircle2, WifiOff,
-  Eye, EyeOff, Pencil, Trash2, Check, QrCode, UsersRound,
+  Eye, EyeOff, Pencil, Trash2, Check, QrCode, UsersRound, Download,
 } from "lucide-react";
 
 
@@ -467,6 +468,29 @@ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
   const publicUrl = `${window.location.origin}/emergency/${member.token}`;
   const qrPayload = buildOfflineQrPayload(member, publicUrl);
 
+  // MediVault ID card (credit-card size) built from the same data as the QR.
+  const [cardUrl, setCardUrl] = useState("");
+  const [cardBusy, setCardBusy] = useState("");
+  const [cardError, setCardError] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    cardPreviewUrl(member, qrPayload)
+      .then((url) => { if (!cancelled) setCardUrl(url); })
+      .catch((e) => console.error("ID card preview failed:", e));
+    return () => { cancelled = true; };
+  }, [qrPayload, member]);
+  const downloadCard = async (kind) => {
+    setCardBusy(kind); setCardError("");
+    try {
+      await (kind === "pdf" ? downloadCardPdf : downloadCardPng)(member, qrPayload);
+    } catch (e) {
+      console.error("ID card download failed:", e);
+      setCardError("Couldn't create the card. Please try again.");
+    } finally {
+      setCardBusy("");
+    }
+  };
+
   return (
     <div style={{ maxWidth: 460, margin: "0 auto" }}>
       <button onClick={onBack} style={backBtnStyle}><ArrowLeft size={16} /> Family dashboard</button>
@@ -498,6 +522,32 @@ function MemberDetail({ member, onBack, onUpdate, onRemove }) {
             Open full online view
           </Button>
         </div>
+      </div>
+
+      <div style={{ background: TOKENS.panel, border: `1px solid ${TOKENS.line}`, borderRadius: 18, padding: 20, marginTop: 12 }}>
+        <div style={{ fontFamily: serif, fontSize: 17, color: TOKENS.ink, marginBottom: 4 }}>MediVault ID card</div>
+        <p style={{ fontSize: 12.5, color: TOKENS.muted, margin: "0 0 12px", lineHeight: 1.5 }}>
+          A wallet-size card with this profile&rsquo;s QR. Download it, print it at actual size and keep it with you.
+        </p>
+        {cardUrl ? (
+          <img src={cardUrl} alt={`MediVault ID card for ${member.name}`} style={{ width: "100%", display: "block", borderRadius: 12, boxShadow: "0 6px 20px rgba(15,42,46,0.12)" }} />
+        ) : (
+          <div style={{ aspectRatio: "85.6 / 54", borderRadius: 12, background: TOKENS.tealSoft, display: "flex", alignItems: "center", justifyContent: "center", color: TOKENS.tealDeep }}>
+            <Loader2 size={20} className="mv-spin" />
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+          <Button full icon={cardBusy === "png" ? Loader2 : Download} disabled={!cardUrl || !!cardBusy} onClick={() => downloadCard("png")}>
+            {cardBusy === "png" ? "Preparing…" : "Download PNG"}
+          </Button>
+          <Button variant="ghost" full icon={cardBusy === "pdf" ? Loader2 : Download} disabled={!cardUrl || !!cardBusy} onClick={() => downloadCard("pdf")}>
+            {cardBusy === "pdf" ? "Preparing…" : "Download PDF"}
+          </Button>
+        </div>
+        {cardError && <div style={{ fontSize: 12.5, color: TOKENS.coral, marginTop: 10 }} role="alert">{cardError}</div>}
+        <p style={{ fontSize: 11.5, color: TOKENS.muted, margin: "10px 0 0", lineHeight: 1.5 }}>
+          The PDF prints at real card size (85.6 × 54 mm). The card says &ldquo;Not a government-issued ID&rdquo;. Anyone holding it can see the printed details and scan the QR, so treat it like a medical ID card.
+        </p>
       </div>
 
       <DocumentsPanel onSummaryReady={(summary) => onUpdate(member.id, { aiSummary: summary })} />
